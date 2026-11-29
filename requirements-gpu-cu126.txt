@@ -1,0 +1,7 @@
+# Validated locally with RTX 4090 D (sm_89), NVIDIA driver 580 and Python 3.12.
+# The local-version suffix makes a CPU-only PyTorch wheel ineligible.
+--extra-index-url https://download.pytorch.org/whl/cu126
+-r requirements-gpu-common.txt
+torch==2.7.1+cu126
+warp-lang==1.13.0
+nvidia-cuda-nvcc-cu12==12.6.85

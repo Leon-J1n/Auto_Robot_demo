@@ -1,0 +1,17 @@
+# Runtime imports used by the vendored cuRobo worker. Install together with
+# exactly one CUDA-specific requirements file below.
+yourdfpy==0.0.58
+PyYAML==6.0.3
+networkx==3.4.2
+matplotlib==3.10.9
+numpy-quaternion==2024.0.13
+setuptools-scm==10.3.4
+tqdm==4.70.0
+wheel==0.47.0
+importlib-resources==7.1.0
+viser==1.1.1
+cuda-core[cu12]==1.3.1
+nvidia-cuda-runtime-cu12>=12.6,<13
+embreex==4.4.0.post1
+rtree==1.4.1
+manifold3d==3.5.5
