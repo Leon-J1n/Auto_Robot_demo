@@ -282,6 +282,8 @@ class SceneAssembler:
                 _component(robot, "RobotDriver").get("allowed_arm_environment_names", []),
             )),
         }
+        if current.get("collision_geometry") is not None:
+            result["collision_geometry"] = deepcopy(current["collision_geometry"])
         # The current OLS UR5e + Robotiq assembly has a calibrated grasp
         # center.  Keep this as an adapter default; a future OLS robot can
         # provide its own calibration metadata and override it in the scene.

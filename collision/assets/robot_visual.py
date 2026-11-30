@@ -16,7 +16,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 import trimesh
 
-from .mesh import CACHE_ROOT, prepare_mesh
+from .mesh import CACHE_ROOT, prepare_mesh, cuacd_options, decomposition_version
 
 
 DEFAULTS = dict(mode='visual', max_convex_hulls=8, max_vertices=64,
@@ -49,8 +49,21 @@ def prepare_robot_visual_collisions(source, options=None, *, cache_root=None):
     """Return a derived URDF path, with bounded convex geometry per link."""
     source = Path(source).resolve()
     options = {**deepcopy(DEFAULTS), **deepcopy(options or {})}
-    if set(options) - set(DEFAULTS) or options['mode'] not in ('auto', 'visual', 'authored'):
+    allowed_options = set(DEFAULTS) | {'backend', 'cuacd', 'budget_merge_strategy'}
+    if set(options) - allowed_options or options['mode'] not in ('auto', 'visual', 'authored'):
         raise ValueError('Invalid robot collision_geometry options')
+    budget_strategy = options.pop('budget_merge_strategy', 'nearest_center')
+    if budget_strategy not in ('nearest_center', 'min_volume_growth'):
+        raise ValueError('collision_geometry.budget_merge_strategy is invalid')
+    if budget_strategy != 'nearest_center':
+        options['budget_merge_strategy'] = budget_strategy
+    backend = options.pop('backend', 'coacd')
+    if backend not in ('coacd', 'cuacd'):
+        raise ValueError('collision_geometry.backend must be coacd or cuacd')
+    if backend == 'cuacd':
+        options.update(backend=backend, cuacd=cuacd_options(options.get('cuacd')))
+    elif 'cuacd' in options:
+        raise ValueError('collision_geometry.cuacd requires backend=cuacd')
     # Legacy scene modes remain readable, but never bypass visual generation.
     options['mode'] = 'visual'
     for key, minimum in (('max_convex_hulls', 1), ('max_vertices', 8), ('max_input_faces', 12)):
@@ -65,7 +78,8 @@ def prepare_robot_visual_collisions(source, options=None, *, cache_root=None):
         raise ValueError('Invalid collision_geometry link exclusions or package paths')
     root = ET.parse(source).getroot()
     overrides = options['link_overrides']
-    allowed_overrides = {'max_convex_hulls', 'max_vertices', 'max_input_faces', 'threshold'}
+    allowed_overrides = {'max_convex_hulls', 'max_vertices', 'max_input_faces', 'threshold',
+                         'budget_merge_strategy', 'cuacd'}
     links = {link.get('name') for link in root.findall('link')}
     if (not isinstance(overrides, dict) or set(overrides) - links
             or any(not isinstance(value, dict) or set(value) - allowed_overrides for value in overrides.values())):
@@ -74,6 +88,14 @@ def prepare_robot_visual_collisions(source, options=None, *, cache_root=None):
         for key, value in values.items():
             if key == 'threshold':
                 valid = not isinstance(value, bool) and isinstance(value, (int, float)) and np.isfinite(value) and value > 0
+            elif key == 'budget_merge_strategy':
+                valid = value in ('nearest_center', 'min_volume_growth')
+            elif key == 'cuacd':
+                try:
+                    cuacd_options(value)
+                    valid = backend == 'cuacd'
+                except ValueError:
+                    valid = False
             else:
                 valid = type(value) is int and value >= {'max_convex_hulls': 1, 'max_vertices': 8, 'max_input_faces': 12}[key]
             if not valid:
@@ -107,12 +129,15 @@ def prepare_robot_visual_collisions(source, options=None, *, cache_root=None):
         path = _asset(mesh.get('filename'), source, options['package_paths'])
         mesh.set('filename', str(path))
         inputs.append(dict(path=str(path), sha256=sha256(path.read_bytes()).hexdigest()))
-    identity = dict(schema=3, coacd=version('coacd'), trimesh=version('trimesh'),
+    identity = dict(schema=3, trimesh=version('trimesh'),
                     simplifier=version('fast-simplification'),
                     urdf=ET.tostring(root, encoding='unicode'),
                     inputs=inputs, options=options, decomposition=DECOMPOSITION_SETTINGS)
+    identity[backend] = decomposition_version(backend)
+    if backend == 'cuacd':
+        identity.update(schema=4, backend=backend)
     key = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    directory = Path(cache_root or CACHE_ROOT) / 'robots' / key
+    directory = Path(cache_root or CACHE_ROOT).resolve() / 'robots' / key
     target, manifest = directory / 'robot.urdf', directory / 'manifest.json'
     if directory.exists() and not manifest.exists():
         raise ValueError(f'Incomplete robot collision cache: {directory}')
@@ -127,6 +152,10 @@ def prepare_robot_visual_collisions(source, options=None, *, cache_root=None):
     settings = dict(max_convex_hull=options['max_convex_hulls'], decimate=True,
                     max_ch_vertex=options['max_vertices'], threshold=options['threshold'],
                     max_input_faces=options['max_input_faces'], **DECOMPOSITION_SETTINGS)
+    if 'budget_merge_strategy' in options:
+        settings['budget_merge_strategy'] = options['budget_merge_strategy']
+    if backend == 'cuacd':
+        settings.update(backend=backend, cuacd=options['cuacd'])
     records, dependencies = [], {}
     with tempfile.TemporaryDirectory(dir=directory.parent, prefix=key + '.') as tmp:
         staging = Path(tmp)
@@ -177,7 +206,8 @@ def prepare_robot_visual_collisions(source, options=None, *, cache_root=None):
             combined.write_text(trimesh.exchange.obj.export_obj(merged, include_texture=False), encoding='utf-8')
             link_settings = dict(settings)
             mapping = dict(max_convex_hulls='max_convex_hull', max_vertices='max_ch_vertex',
-                           max_input_faces='max_input_faces', threshold='threshold')
+                           max_input_faces='max_input_faces', threshold='threshold',
+                           budget_merge_strategy='budget_merge_strategy', cuacd='cuacd')
             link_settings.update({mapping[key]: value for key, value in overrides.get(name, {}).items()})
             prepared = prepare_mesh(combined, cache_root=cache_root, settings=link_settings)
             for collider in list(link.findall('collision')):
