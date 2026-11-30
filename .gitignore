@@ -20,7 +20,7 @@ collision/**/__pycache__/
 ._simplatform_source/
 libraries/simplatform/build_rebuild/
 
-# Keep complete request bundles and execution code/output, including files
+# Keep request inputs and execution code/output, including files
 # that otherwise match the generic cache, log or backup exclusions above.
 !/requests/
 !/requests/**/
@@ -28,3 +28,11 @@ libraries/simplatform/build_rebuild/
 !/execution/
 !/execution/**/
 !/execution/**
+
+# Generated request results stay local.
+/requests/**/output/
+
+# Local diagnostics and generated execution bytecode.
+/.codex-tmp/
+/execution/**/__pycache__/
+/execution/**/*.py[cod]
