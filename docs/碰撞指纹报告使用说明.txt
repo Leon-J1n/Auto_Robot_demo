@@ -1,0 +1,65 @@
+碰撞指纹报告：两端对比步骤
+============================================================
+
+当前故障分类：首个 approach 的碰撞规划失败并耗尽总搜索预算。
+VLM 请求、目标解析和 IK 已有正常结果；不能据此称为模型响应错误。
+execution.traj 和 final_scene.json 的存在不代表任务成功，必须查看 summary 和命令结果。
+
+一、两端分别运行
+将 demo/tools/collision_fingerprint.py 同步到目标端仓库。
+工具仅使用 Python 标准库，不导入仿真库、不启动 OLS、不生成凸块、不清理缓存。
+应使用执行任务的同一个 Python 环境，从仓库根目录运行。
+
+Windows 本地示例：
+  .\.venv\Scripts\python.exe -B -m demo.tools.collision_fingerprint --commands requests/commands.005/commands.005.json --output tests/output/collision_fingerprint_local.json
+
+Linux 远端示例（按实际环境替换 Python 路径）：
+  .venv/bin/python -B -m demo.tools.collision_fingerprint --commands requests/commands.005/commands.005.json --output tests/output/collision_fingerprint_remote.json
+
+若任务输出保存在其他目录，增加 --run-output /实际/output目录。
+自定义资产镜像或缓存目录分别使用 --asset-root 和 --cache-root。
+每次使用新的报告文件名，工具拒绝覆盖报告；报告不能放进任务输出或碰撞缓存目录。
+不要为了制作指纹先重新运行任务，因为运行入口会清空上次 output。
+
+二、比较顺序
+1. commands.sha256、scene.sha256、git_commit、code_sha256。
+   当前代码文件哈希可揭示已提交版本相同但工作区实现不同的情况。
+2. source_assets：机器人 robot_urdf_sha256、源模型入口和 source_mesh_sha256。
+   按 object_name、link_name、kind、index 对应两端记录，不以绝对路径作身份。
+3. dependency_versions：特别是 coacd、trimesh、fast-simplification、mujoco。
+4. decomposition_options 和 cache.matched_manifests[].identity。
+   前者是当前代码默认值，后者是缓存生成时写入的身份和实际设置。
+5. runtime.links：按 link_name 对比 convex_part_count 与每个凸块 SHA256。
+   必要时对比排序后的哈希多重集合，避免把单纯凸块重排误认为内容差异。
+6. cache：manifest 原始 SHA256、files 中 expected_sha256 和 actual_sha256。
+   不一致或缺失必须进一步排查，不能以文件存在代替完整性校验。
+7. collision_exemptions、源 URDF joint_adjacency 及相关策略代码哈希。
+   编译 XML 的 contact/exclude 是已记录的物理排除规则。
+   不能将其当作完整的动态规划豁免，更不能视为规则经过审核的证明。
+8. source_assets 的场景 Transform、原始 mesh scale、visual/collision origin，
+   以及 runtime 中的 body_transform、geom attributes 和 mesh_attributes。
+   用于人工检查 scale 或 transform 是否被重复应用，不会自动证明变换链正确。
+
+三、缓存选择证据
+工具从命令结果中读取实际记录的派生 robot.urdf 缓存键，并寻找对应 manifest。
+对于凸块，使用已编译场景引用的实际 OBJ 内容哈希匹配缓存 manifest。
+目录中的其他缓存不自动视为本次已加载缓存，不使用最新修改时间猜测缓存。
+运行输出从其他主机复制时，优先读取 output/runtime/mujoco/urdf_meshes 内随包携带的别名文件。
+
+注意：内容匹配能证明凸块字节相同，不能完全证明进程当时打开了哪个绝对路径。
+旧输出未记录的运行时事实无法靠事后扫描补齐。
+源资产、依赖版本、代码和现存 manifest 反映当前主机状态，不自动等同于历史运行状态。
+若输出创建后改过资产、环境或规则，应在报告交接时明确说明。
+
+四、哈希含义与边界
+不要只比较 AABB；本工具直接记录源文件、凸块 OBJ 和 manifest 的 SHA256。
+SHA256 不同可确认字节不同，但相同几何也可能由于 OBJ 顶点排序、格式或注释不同而哈希不同。
+派生 URDF 和 manifest 可包含绝对路径，因此其原始哈希跨端不同不一定意味着几何不同。
+应继续比较源 URDF、源网格、凸块及生成设置，避免仅凭缓存目录名判定问题。
+
+base 与 upper_arm_link 的豁免必须核对合法的已审核控制端规则。
+不要仅因日志出现该碰撞对就添加豁免，也不要关闭自碰撞检查。
+原始 URDF 直接相邻关系与经过固定关节焊接后的邻接关系也可能不同，需要结合规划实现判断。
+
+待资产、依赖、参数、凸块、规则和变换证据对齐后，再隔离目标约 0.30 mm 差异、
+离散碰撞采样、规划候选顺序和规划预算等因素。

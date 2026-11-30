@@ -1,0 +1,333 @@
+Robot Agent：场景任务到轨迹与最终场景完整链路
+============================================================
+
+编写日期：2026-11-22
+代码基线：52fb43f（原功能提交 7fb5b81 的历史合并版本）
+用途：其他端部署时理解模块职责、运行入口、数据流及输出文件。
+本文路径均相对于仓库根目录，不依赖原机器的绝对路径。
+说明：本文根据当前实现梳理，不代表已经完成其他操作系统的部署验证。
+
+一、整体工作方式
+------------------------------------------------------------
+输入是场景 JSON 和任务 JSON；任务已经包含有序的结构化技能命令。
+系统按命令逐步执行，每一步读取当前实测状态，再解析目标、求解、规划、执行。
+并非初始化时一次性计算完整任务的所有轨迹。
+
+场景 JSON + 任务 JSON + 对象库资产 + 全局配置
+    |
+    v
+场景身份与任务校验 -> 资源解析 -> 机器人与夹爪装配
+    |
+    v
+初始化运动学 / FCL 碰撞模型 / MuJoCo 执行模型
+    |
+    v
+读取当前状态 -> 解析命令目标 -> 技能拆分为子步骤
+    |
+    +-> 运动：IK 候选 -> 路径规划 -> 连续化与时间参数化
+    |                                    |
+    |                                    v
+    |                              执行前碰撞验证
+    |                                    |
+    +-> 夹爪：开合与抓持检查              |
+                   |                     |
+                   +----------+----------+
+                              v
+                       MuJoCo 物理执行
+                              |
+                              v
+                  记录实测关节、物体和夹爪状态
+                              |
+                  更新黑板、运动学和碰撞模型
+                              |
+                   下一个子步骤 / 下一条命令
+                              |
+                              v
+                       全部结束或中途失败
+                              |
+             +----------------+----------------+
+             |                                 |
+             v                                 v
+   frames.jsonl -> execution.traj     原始场景 + 实测末态
+                                               |
+                                               v
+                                        final_scene.json
+
+重要区别：
+1. planned/ 下保存规划参考轨迹。
+2. execution.traj 来自实际执行帧，供 WebEditor 回放。
+3. final_scene.json 是最终时刻的可编辑场景，不包含完整运动过程。
+4. final_state.npz 保存更多 MuJoCo 状态数组，不等同于可编辑场景。
+
+二、输入文件
+------------------------------------------------------------
+示例任务目录：requests/commands.005/
+
+场景：ur5_table_sorting.json
+描述机器人、夹爪、物体、相机、安装关系、资产引用、初始位姿和关节状态。
+
+任务：commands.005.json
+主要字段：schema_version、request_id、scene_id、scene_version、scene_file、commands。
+scene_file 相对于任务文件所在目录解析。
+scene_id 和 scene_version 必须与实际场景一致。
+commands 中的 command_id 必须非空且唯一，命令按数组顺序执行。
+对象类 target 通常是场景中的 object_id_in_scene；home 等是命名目标。
+description 是描述文本，当前入口不会根据它自动拆解自然语言任务。
+
+005 示例有 15 条命令：
+接近苹果 -> 抓取 -> 抬升 -> 撤退
+-> 接近托盘 -> 放入托盘 -> 撤退
+-> 再次接近苹果 -> 抓取 -> 抬升 -> 撤退
+-> 接近托盘 -> 放到托盘后方 5 cm -> 撤退 -> 返回 home。
+
+三、场景解析与资源装配
+------------------------------------------------------------
+入口：demo/run_demo.py 中的 run() / _run()。
+资源解析：execution/resources/resolver.py，SceneResourceCoordinator.resolve()。
+场景装配：demo/scene/assembler.py；机器人装配还涉及 execution/resources/assembly.py。
+
+主要步骤：
+1. 读取任务，校验格式、场景身份、版本及命令。
+2. 通过 MetadataRef 等引用解析对象库元数据和本地资产。
+3. 在 services/object_library_server/data 中定位 URDF、网格等文件。
+4. 处理父子坐标变换、机器人与夹爪装配、基座和末端定义、TCP 标定。
+5. 读取初始关节，补齐运动、规划、轨迹输出等默认配置。
+6. 生成运行场景副本，不改写原始输入场景。
+
+对象库不仅提供文件，还提供物体交互相关信息；需要时通过 OLS 查询。
+全局设置位于 config/global.json；运动姿态等配置还涉及 config/arm_posture.json。
+视觉调用配置位于 config/vlm.json，部署时需按目标端环境配置可用服务和凭据。
+
+四、初始化三套计算模块
+------------------------------------------------------------
+1. 运动学：从机器人 URDF、基座变换及 TCP 定义建立 FK / IK 能力。
+   FK：由关节角求末端位姿；IK：由目标末端位姿求候选关节角。
+2. 碰撞：SimPlatform/FCL 检查机器人、自碰撞、环境及相关携带物碰撞。
+   带夹爪场景还使用 GraspCollisionChecker 等处理交互碰撞。
+3. 执行：MuJoCo 编译并加载运行模型，负责控制、接触和物理仿真。
+
+编译输出目录：output/runtime/mujoco/。
+初始化会检查初始碰撞及运动学、碰撞、执行模型的一致性。
+场景解析默认启用规划碰撞代理，可用 planning_collision_proxy 覆盖。
+规划代理和查看器中的仿真碰撞几何不是同一份显示内容。
+
+五、按命令解析目标与拆分技能
+------------------------------------------------------------
+编排：atomic_skill/runner.py，TaskSkillExecutor。
+命令转换：demo/interaction/command_converter.py。
+交互目标：demo/interaction/object_library.py 及视觉、放置等相关模块。
+
+目标解析方式：
+1. 关节或命名目标：转换为关节目标或场景中定义的目标。
+2. 对象目标：结合对象库局部交互位姿、物体当前位姿和 TCP 标定，得到世界坐标目标。
+3. 视觉目标：相关任务会使用相机、VLM、深度和腕部精估计等流程。
+   全局感知可预先尝试任务目标估计；具体行为取决于任务和估计结果。
+4. 相对目标：根据参考坐标系和当前状态计算后方、抬升等偏移。
+
+此时得到的是目标位置与姿态，尚不是完整轨迹。
+技能会编排运动、夹爪开合、抓持检查等子步骤。
+具体拆分取决于技能和任务写法；示例中 approach、pick、lift_up、retreat 本身也可分别作为命令。
+
+六、IK 候选与几何路径规划
+------------------------------------------------------------
+公共运动流程：atomic_action/motion/common/action.py，_MoveExecutor。
+运动类型包括 joint、linear、circular。
+
+位姿目标 -> IK 多解 -> 等价关节构型及限位检查
+         -> 碰撞筛选 -> 关节移动量和姿态偏好评估 -> 路径候选。
+
+普通运动流程优先检查直接路径。
+直接路径发生碰撞，且请求允许重规划时，进入避障分支。
+当前普通运动避障实现使用 RRT-Connect，并包含路径简化、优化及最终碰撞检查。
+显式指定 planning.planner_type 为 curobo 时，入口使用独立的 cuRobo 分支。
+不能将普通自动分支一概理解为 direct -> cuRobo。
+
+严格直线等硬约束不能被随意放宽成绕行；不满足时可返回规划失败。
+交互技能中的部分降级仅限规划失败且没有实际运动的情形，具体由技能实现决定。
+
+主要代码：
+planning/planners/direct_planner.py
+planning/planners/collision_free_planner.py
+planning/planners/trajopt_optimizer.py
+planning/planners/curobo/
+
+此阶段的路径形式是 q0 -> q1 -> ... -> q目标，每个 q 是一组机械臂关节角。
+
+七、连续化与时间参数化
+------------------------------------------------------------
+主要代码：planning/trajectory/time_parameterization.py。
+入口调用 prepare_continuous_trajectory() 准备普通运动的执行参考。
+
+处理步骤：
+1. 将几何路径连续化，默认使用 cubic_c2 插值。
+2. 根据关节速度、加速度等限制生成随时间变化的关节参考。
+3. 根据执行模型的时间步长采样，形成关节位置与时间戳。
+4. 再次检查连续化后的路径碰撞以及需要保持的直线、圆弧等几何条件。
+5. 默认三次插值碰撞时，尝试 PCHIP；仍不可行则返回失败。
+
+主要结果包括 waypoints、geometric_waypoints、time_parameterized_waypoints、
+timestamps、duration 及规划和验证诊断，具体字段随规划分支而异。
+每条命令的规划数据独立保存到 trajectories/planned/，并由命令结果引用。
+
+当前全局配置中的速度缩放为 0.4，加速度缩放为 0.8；请求及场景可影响最终生效参数。
+仓库存在其他时间参数化接口，不能据此认为所有执行分支都必然使用 Ruckig。
+
+八、MuJoCo 执行与状态反馈
+------------------------------------------------------------
+主要代码：execution/backends/mujoco/backend.py。
+执行时按仿真时间插值参考关节位置，向执行器写入控制指令，调用 mj_step 推进物理。
+机械臂运动依靠控制与物理仿真，不是每帧直接改写 qpos 来模拟运动。
+夹爪和抓持也会影响实际状态。
+
+执行阶段检查参考起点、关节范围、超时和终点收敛等条件。
+规划参考与实际执行结果可能因动力学、接触和跟踪误差存在差异。
+命令报告标记 collision_policy=planning_only；不能把执行记录理解为完整的实际路径碰撞保证。
+
+状态同步：execution/runtime/synchronizer.py，SceneStateSynchronizer。
+MuJoCo 实测状态是初始化后更新规划模型的依据。
+同步内容包括机械臂关节、物体位姿、黑板及碰撞模型中的对象变换。
+下一条命令基于更新后的状态规划；例如苹果进入托盘后，后续抓取使用其新位置。
+
+记录回调将执行状态写入 trajectories/frames.jsonl：
+frame_index、command_id、substep，以及关节、物体、夹爪、机构等状态。
+规划采样时间步长、物理步数、回放帧率不是同一个概念。
+
+九、导出轨迹回放文件 execution.traj
+------------------------------------------------------------
+主要代码：execution/output/trajectory_export.py。
+入口：write_traj_from_jsonl() -> write_traj()。
+
+输入：运行场景、初始关节、实际执行 frames.jsonl。
+处理：按执行命令分段、映射场景对象 ID、编码关节和物体轨迹。
+输出：trajectories/execution.traj，二进制 TRAJ v2 格式，供 WebEditor 回放。
+
+机器人轨道保存关节状态，夹爪保存对应驱动值；普通物体保存位置和四元数，
+有驱动关节的机构保存相应关节值。运行装配中合并的夹爪对象会按原场景恢复用于导出。
+不是把 planned/ 中的参考关节数组直接复制成回放。
+
+当前默认 fps=60、pause_seconds=1.0。
+导出会对符合条件的命令段插入起始样本停顿，因此回放时长可能长于物理执行时长。
+当前导出要求恰好一个被识别的机器人对象；机械臂关节轨道最多支持七轴。
+部署多机器人场景时，需要另行确认导出能力，不应仅凭规划模块能力推断回放支持。
+
+十、导出最终状态场景 final_scene.json
+------------------------------------------------------------
+主要代码：demo/final_scene.py，final_scene()。
+
+1. 深拷贝原始输入场景，不直接导出被装配改造后的运行场景。
+2. 根据实际末态更新普通物体的 Transform。
+3. 有父对象时，将实测世界位姿转换回父对象局部位姿。
+4. 从实际 MuJoCo 关节值更新 RobotDriver：
+   initial_joint_positions_rad 和 now_joint_positions_rad。
+5. 保留原始资产、安装关系、相机和其他场景定义。
+
+输出：snapshots/final_scene.json。
+该文件表达结束时的可编辑场景，不能替代完整物理仿真检查点。
+
+同时保存：
+snapshots/state.json：可读的实测末态。
+snapshots/final_state.npz：qpos、qvel、ctrl、eq_active、eq_data、time 等仿真状态。
+snapshots/blackboard.json：最终黑板快照。
+
+这些导出位于 finally 清理阶段。成功或中途失败，只要存在可用运行状态，
+都会尝试保存末态；初始化过早失败、执行记录不存在或导出自身失败时，文件可能缺失。
+需要检查 summary.json 中的成功状态和 trajectory_export_error、final_scene_export_error 等信息。
+
+十一、输出目录与消费方式
+------------------------------------------------------------
+output/
+  summary.json                         整体结果、命令数、失败信息、文件引用
+  commands/results.jsonl               每条命令一行，包含子步骤与相关诊断
+  metrics/planning.jsonl               每条命令耗时及关键计数
+  trajectories/planned/*.json          规划路径、时间参数化轨迹及诊断
+  trajectories/frames.jsonl            实际执行的逐帧状态
+  trajectories/execution.traj          WebEditor 回放文件
+  snapshots/final_scene.json           最终可编辑场景
+  snapshots/state.json                 实测末态 JSON
+  snapshots/final_state.npz            MuJoCo 末态数组
+  snapshots/blackboard.json            最终黑板
+  runtime/mujoco/                      本次编译的仿真资源
+
+默认 output 位于任务文件所在目录，也可以通过 --output 指定。
+每次运行前会清空指定输出目录，同一输出目录不允许并发运行。
+输入文件和需要长期保存的结果应放在输出目录之外。
+
+其他端调用时建议：
+1. 等待进程结束并读取退出码。
+2. 读取 summary.json 判断执行及导出结果。
+3. 用 execution.traj 展示过程；用 final_scene.json 加载最终布局。
+4. 需要诊断时追踪 results.jsonl、planned/ 和 frames.jsonl。
+5. 移动输出目录后，不依赖 summary 中残留的原机器绝对路径；按输出目录定位文件。
+
+十二、其他端部署入口与资源
+------------------------------------------------------------
+应携带完整代码、任务和场景、对象库资产以及所需本地计算库。
+不能只复制场景和任务文件就期待运行，因为机器人 URDF、网格及本地库均为外部依赖。
+
+关键目录：
+demo/、atomic_skill/、atomic_action/、execution/、kinematics/、planning/、collision/、
+sensors/、utils/、services/、libraries/、config/、requests/。
+
+Python 依赖：根 requirements.txt（注释指定 Python 3.10）。
+该文件包含本地 editable 包和其他依赖文件，因此应在仓库根目录安装。
+以下为 Windows PowerShell 基础步骤，不代表原生库和目标端环境已自动准备好：
+
+  python -m venv .venv
+  .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+还必须准备可加载的 SimPlatform 原生库及其传递依赖。
+当前入口默认指向 libraries/simplatform/bin/sim_platform_c.dll。
+Linux、不同 CPU 架构或不同运行环境不能直接复用 Windows DLL，需准备匹配的原生构建并验证。
+IK 相关安装或构建说明参见 libraries 下对应后端 README。
+显式使用 cuRobo 时还需其对应运行环境；普通自动规划分支不等同于强制启用 cuRobo。
+视觉任务需要目标端可用的 VLM 配置、网络和凭据，不应将密钥写入部署说明或公开仓库。
+
+在仓库根目录运行 005 示例（单行 PowerShell 命令）：
+
+  .\.venv\Scripts\python.exe -B -m demo.run_demo --commands requests\commands.005\commands.005.json --start-object-library --library libraries\simplatform\bin\sim_platform_c.dll
+
+查看实时仿真窗口时，在命令末尾添加 --viewer。
+打开 viewer 后，执行结束会等待用户关闭窗口，进程才退出。
+
+使用已有对象库服务时，将 --start-object-library 替换为：
+
+  --object-library-url http://实际服务地址:端口
+
+上述两个对象库参数互斥。
+远端 OLS 服务不意味着本地 URDF 和网格资产可以省略；场景装配仍需对应本地资产文件。
+自定义输出位置可以添加 --output 路径，注意该目录会被清空。
+
+入口退出码：0 表示成功，2 表示返回 suspend 状态，1 表示其他失败。
+当前运行器还存在将部分命令 suspend 记录为 partial 并继续后续命令的逻辑，
+因此部署验收不应只看总退出码，还应检查逐命令 status、completion 及保留的诊断字段。
+
+十三、当前已有示例结果
+------------------------------------------------------------
+编写时本地 requests/commands.005/output/summary.json 显示：
+command_count=15，successful_command_count=15，failed_command_count=0，
+frame_count=1296，physics_steps=10200，execution_backend=mujoco。
+这是已有输出，不是本文编写过程中重新执行得到的结果，也不是其他端的验收结果。
+这些本地运行输出此前存在未提交修改，与代码提交基线应分别理解。
+
+十四、关键代码索引
+------------------------------------------------------------
+demo/run_demo.py                           总入口、初始化、命令循环、最终导出
+execution/resources/resolver.py            场景解析、配置和资源一致性
+demo/scene/assembler.py                    场景对象与资产装配
+execution/resources/assembly.py            机器人装配
+atomic_skill/runner.py                     技能命令分派及子步骤编排
+demo/interaction/command_converter.py      结构化命令到运动请求
+demo/interaction/object_library.py         对象库交互目标与候选
+demo/interaction/vlm_grasp.py              视觉交互目标解析
+atomic_action/motion/common/action.py      运动校验、策略、规划和执行流程
+planning/planners/                         直接路径、RRT、优化及 cuRobo
+planning/trajectory/time_parameterization.py 连续化、时间参数化和执行前验证
+execution/backends/mujoco/backend.py       MuJoCo 控制与状态采样
+execution/runtime/synchronizer.py          实测状态到规划侧的同步
+execution/output/trajectory_export.py      实测帧导出 TRAJ 回放
+demo/final_scene.py                        实测末态导出原格式场景
+config/global.json                        全局运动、碰撞与回放参数
+requirements.txt                          Python 依赖入口
+
+参考文档：requests/README.md、demo/readme.md、planning/README.md、
+execution/README.md、collision/README.md、demo/SKILLS.md。
