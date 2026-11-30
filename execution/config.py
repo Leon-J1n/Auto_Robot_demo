@@ -8,12 +8,13 @@ from pathlib import Path
 GLOBAL_CONFIG_PATH = Path(__file__).resolve().parents[1] / 'config' / 'global.json'
 _KEYS = {'motion': {'velocity_scale', 'acceleration_scale'},
          'trajectory': {'fps', 'pause_seconds'},
-         'planning': {'ik_validation', 'collision_validation', 'collision_free'},
+         'planning': {'ik_validation', 'collision_validation', 'collision_free', 'linear_sampling'},
          'gripper': {'open_speed', 'close_speed', 'grasp_force', 'hold_force', 'maximum_force'}}
 _PLANNING_KEYS = {
     'ik_validation': {'position_tolerance_m', 'orientation_tolerance_rad'},
     'collision_validation': {'resolution_rad'},
     'collision_free': {'rrt_resolution_rad'},
+    'linear_sampling': {'cartesian_step_m', 'joint_step_rad'},
 }
 
 
@@ -93,3 +94,17 @@ def gripper_settings(overrides=None):
               **{key: value for key, value in (overrides or {}).items() if key in allowed}}
     validate_config({'gripper': values}, partial=True)
     return values
+
+
+def linear_sampling_settings(request=None):
+    """Resolve linear planning density; explicit motion parameters take priority."""
+    request = request or {}
+    defaults = load_global_config()['planning'].get('linear_sampling', {})
+    settings = {**defaults, **request.get('planning', {}).get('linear_sampling', {})}
+    params = request.get('strategy_params', {})
+    step = params.get('cartesian_step', settings.get('cartesian_step_m', 0.02))
+    joint_step = settings.get('joint_step_rad', 0.04)
+    for name, value, upper in [('cartesian_step', step, 0.1), ('joint_step_rad', joint_step, 0.4)]:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= upper:
+            raise ValueError(f'{name} must be finite, positive and at most {upper}')
+    return float(step), float(joint_step)

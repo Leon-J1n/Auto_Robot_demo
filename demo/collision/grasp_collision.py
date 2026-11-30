@@ -611,66 +611,45 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
                     getattr(self, '_arm_environment_geom_pairs', frozenset()),
                     getattr(self, '_lift_ignored_payload_geoms', frozenset()))
         if getattr(self, '_pair_key', None) != pair_key:
-            pairs, visited = [], set()
-            for a in moving:
-                for z in self.geoms:
-                    pair = frozenset((a, z))
-                    if a == z or pair in visited:
-                        continue
-                    visited.add(pair)
-                    if pair in getattr(self, '_arm_environment_geom_pairs', ()):
-                        continue
-                    if a in getattr(self, '_lift_ignored_payload_geoms', ()) or z in getattr(self, '_lift_ignored_payload_geoms', ()):
-                        continue
-                    # A commanded fully closed shape can contain internal
-                    # finger contact. This endpoint prefilter checks the tool
-                    # against the environment, not its internal closing limit.
-                    if gripper_width is not None and a in self.tool_geoms and z in self.tool_geoms:
-                        continue
-                    ba, bz = int(m.geom_bodyid[a]), int(m.geom_bodyid[z])
-                    if (frozenset((ba, bz)) in getattr(self, '_gripper_internal_body_pairs', set())
-                            or (self.body_names[ba].startswith('robotiq_2f85')
-                                and self.body_names[bz].startswith('robotiq_2f85'))):
-                        continue
-                    if ba not in self.robot_bodies and bz not in self.robot_bodies and not ({ba, bz} & payload_bodies):
-                        continue
-                    if self.allow_gripper_environment_contact and (
-                            (a in self.tool_geoms and bz not in self.robot_bodies) or
-                            (z in self.tool_geoms and ba not in self.robot_bodies)):
-                        continue
-                    rigid_pair = frozenset((int(m.body_weldid[ba]), int(m.body_weldid[bz])))
-                    if ba == bz or (ba in self.robot_bodies and bz in self.robot_bodies and (
-                            m.body_weldid[ba] == m.body_weldid[bz] or rigid_pair in self.adjacent or frozenset((ba, bz)) in self.excluded)):
-                        continue
-                    names = (self.body_names[ba], self.body_names[bz])
-                    # Once an object is confirmed as held, the whole articulated
-                    # gripper is allowed to remain in contact with that payload.
-                    # Pick also allows the whole gripper to contact its selected
-                    # object while approaching. Other scene contacts stay checked.
-                    # A mechanism request names a specific articulated link,
-                    # while MuJoCo contacts may report either that link or its
-                    # mechanism root body. Treat both forms as the same target
-                    # for the narrow retreat-contact allowance.
-                    target_text = str(target) if target else ''
-                    target_prefix = target_text.rsplit('_', 1)[0] if target_text else ''
-                    target_body_match = bool(target_bodies) and (ba in target_bodies or bz in target_bodies)
-                    target_internal_match = bool(target_bodies) and ba in target_bodies and bz in target_bodies
-                    target_name_internal = bool(target_prefix) and all(
-                        str(n).startswith(target_prefix) for n in names)
-                    target_match = bool(target) and (
-                        target_text in names or
-                        # Link target -> mechanism root body, e.g.
-                        # Drawer__Nightstand0061_drawer01 -> Drawer__Nightstand0061.
-                        any(target_text.startswith(str(n) + '_') for n in names) or
-                        # Root target -> one of its articulated links.
-                        any(str(n).startswith(target_text + '_') for n in names)
-                    )
-                    if target_internal_match or target_name_internal or (allow_target_contact and
-                            (target_body_match or target_match) and
-                            any(n.startswith('robotiq_2f85') for n in names)):
-                        continue
-                    support = bool({ba, bz} & payload_bodies) and (a in self.support_geoms or z in self.support_geoms)
-                    pairs.append((a, z, support))
+            from collision.planning_policy import _pair_topology
+            aa, zz, ba, bz, robot_a, robot_z, rigid, internal = _pair_topology(self)
+            mask = np.isin(aa, list(moving)) | np.isin(zz, list(moving))
+            mask &= ~rigid & ~internal
+            payload_a = np.isin(ba, list(payload_bodies))
+            payload_z = np.isin(bz, list(payload_bodies))
+            mask &= robot_a | robot_z | payload_a | payload_z
+            ignored = getattr(self, '_lift_ignored_payload_geoms', ())
+            mask &= ~np.isin(aa, list(ignored)) & ~np.isin(zz, list(ignored))
+            if gripper_width is not None:
+                mask &= ~(np.isin(aa, list(self.tool_geoms)) & np.isin(zz, list(self.tool_geoms)))
+            if self.allow_gripper_environment_contact:
+                mask &= ~((np.isin(aa, list(self.tool_geoms)) & ~robot_z) |
+                          (np.isin(zz, list(self.tool_geoms)) & ~robot_a))
+            excluded_body_pairs = getattr(self, '_gripper_internal_body_pairs', set())
+            arm_pairs = getattr(self, '_arm_environment_geom_pairs', ())
+            candidates = np.flatnonzero(mask)
+            if excluded_body_pairs or arm_pairs:
+                candidates = [i for i in candidates
+                              if frozenset((int(ba[i]), int(bz[i]))) not in excluded_body_pairs
+                              and frozenset((int(aa[i]), int(zz[i]))) not in arm_pairs]
+            target_text = str(target) if target else ''
+            target_prefix = target_text.rsplit('_', 1)[0] if target_text else ''
+            matches = {body for body, name in enumerate(self.body_names) if target and (
+                name == target_text or target_text.startswith(name + '_') or name.startswith(target_text + '_'))}
+            prefix_matches = {body for body, name in enumerate(self.body_names)
+                              if target_prefix and name.startswith(target_prefix)}
+            gripper_bodies = {body for body, name in enumerate(self.body_names) if name.startswith('robotiq_2f85')}
+            pairs = []
+            for i in candidates:
+                first, second = int(ba[i]), int(bz[i])
+                if ((first in target_bodies and second in target_bodies)
+                        or (first in prefix_matches and second in prefix_matches)
+                        or (allow_target_contact and
+                            (first in target_bodies or second in target_bodies or first in matches or second in matches)
+                            and (first in gripper_bodies or second in gripper_bodies))):
+                    continue
+                support = bool(payload_a[i] or payload_z[i]) and (aa[i] in self.support_geoms or zz[i] in self.support_geoms)
+                pairs.append((int(aa[i]), int(zz[i]), support))
             self._pairs = np.asarray(pairs, dtype=int).reshape(-1, 3)
             self._pair_key = pair_key
         if getattr(self, '_policy_only', False):

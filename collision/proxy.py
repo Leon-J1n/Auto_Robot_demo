@@ -53,6 +53,25 @@ def _digest(value):
     return sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def _geometry_signature(checker):
+    """Only immutable local shapes and assembly membership; never contact policy."""
+    runtime = checker.backend
+    digest = sha256()
+    for name in ('geom_pos', 'geom_quat', 'geom_size', 'geom_type', 'geom_bodyid',
+                 'geom_dataid', 'mesh_vert', 'mesh_face', 'mesh_vertadr', 'mesh_vertnum',
+                 'mesh_faceadr', 'mesh_facenum'):
+        values = np.asarray(getattr(runtime.model, name, ()))
+        digest.update(name.encode())
+        digest.update(str((values.shape, values.dtype)).encode())
+        digest.update(values.tobytes())
+    for value in (getattr(checker, 'geoms', ()), checker.robot_bodies, getattr(checker, 'body_names', ()),
+                  getattr(runtime.gripper_controller, 'held_name', None),
+                  getattr(runtime, 'object_ids', {}),
+                  getattr(getattr(getattr(runtime, 'resources', None), 'robot_xml', None), 'attrib', {})):
+        digest.update(repr(value).encode())
+    return digest.hexdigest()
+
+
 def _pair_key(a, b):
     return tuple(sorted((tuple(sorted(a['source_geoms'])), tuple(sorted(b['source_geoms'])))))
 
@@ -131,22 +150,30 @@ def _cover_convex_mesh(geom, cell_size, cache):
     from scipy.spatial import ConvexHull
 
     points = _local_points(geom, cache)
-    low, high = points.min(axis=0), points.max(axis=0)
-    cells = _cover_box(low, high, cell_size)
-    hull = ConvexHull(points)
-    normals = hull.equations[:, :3]
-    offsets = -np.max(points @ normals.T, axis=0)
-    widths = np.maximum(high - low, 1.e-8)
-    half = widths / np.maximum(1, np.ceil(widths / cell_size)) / 2
-    centers = np.asarray([sphere['center'] for sphere in cells])
-    reach = np.abs(normals) @ half
-    keep = np.all(centers @ normals.T + offsets <= reach + 1.e-8, axis=1)
+    key = ('convex-cover', sha256(points.tobytes()).digest(), float(cell_size))
+    cached = cache.get(key)
+    if cached is None:
+        low, high = points.min(axis=0), points.max(axis=0)
+        cells = _cover_box(low, high, cell_size)
+        hull = ConvexHull(points)
+        normals = hull.equations[:, :3]
+        offsets = -np.max(points @ normals.T, axis=0)
+        widths = np.maximum(high - low, 1.e-8)
+        half = widths / np.maximum(1, np.ceil(widths / cell_size)) / 2
+        centers = np.asarray([sphere['center'] for sphere in cells])
+        reach = np.abs(normals) @ half
+        keep = np.all(centers @ normals.T + offsets <= reach + 1.e-8, axis=1)
+        cached = (centers[keep], cells[0]['radius'])
+        cache[key] = cached
+        if len(cache) > 512:
+            cache.pop(next(iter(cache)))
+    local_centers, radius = cached
     transform = np.asarray(geom['matrix'])
-    centers = centers[keep] @ transform[:3, :3].T + transform[:3, 3]
-    return [dict(center=center.tolist(), radius=cells[0]['radius']) for center in centers]
+    centers = local_centers @ transform[:3, :3].T + transform[:3, 3]
+    return [dict(center=center.tolist(), radius=radius) for center in centers]
 
 
-def _gripper_spheres(g, templates):
+def _gripper_spheres(g, templates, point_cache=None):
     shape = {key:g[key] for key in ('kind', 'size')}
     if 'file_path' in g:
         shape['mesh_sha256'] = sha256(Path(g['file_path']).read_bytes()).hexdigest()
@@ -155,7 +182,7 @@ def _gripper_spheres(g, templates):
         # Source convex parts can change after importer/decomposition updates.
         # A conservative cover remains valid for broadphase; all overlapping
         # candidates are checked against source geometry in _evaluate.
-        points = _local_points(g, {})
+        points = _local_points(g, {} if point_cache is None else point_cache)
         spheres = _cover_box(points.min(axis=0), points.max(axis=0), DEFAULTS['sphere_cell_size'])
         transform = np.asarray(g['matrix'])
         return [dict(center=(transform[:3, :3] @ s['center'] + transform[:3, 3]).tolist(), radius=s['radius'])
@@ -188,7 +215,7 @@ def _convex_self_model(pairs, source, proxies, cache, payload_bodies):
     return dict(pairs=pairs, shapes=shapes)
 
 
-def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=None) -> dict:
+def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=None, geometry_template=None) -> dict:
     if options and set(options) - set(DEFAULTS):
         raise ValueError(f'Unknown planning proxy options: {sorted(set(options)-set(DEFAULTS))}')
     options = {**deepcopy(DEFAULTS), **deepcopy(options or {})}
@@ -226,77 +253,125 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
         primitive = g['id'] if g['robot'] and g['kind'] in ('cylinder', 'capsule', 'sphere', 'mesh') else None
         key = (g['body'], g['robot'], limits[i].tobytes(), primitive)
         groups.setdefault(key, []).append(i)
-    output = []
-    for (_, robot, _, _), members in groups.items():
-        first = geoms[members[0]]
-        body_world = np.asarray(raw['body_world'][str(first['body'])], dtype=float)
-        boxes = []
-        for i in members:
-            g = geoms[i]
-            transform = np.asarray(g['matrix'], dtype=float)
-            if not robot:
-                transform = np.linalg.inv(body_world) @ transform
-            points = _local_points(g, point_cache) @ transform[:3, :3].T + transform[:3, 3]
-            boxes.append((points.min(axis=0), points.max(axis=0)))
-        bins = [list(range(len(boxes)))]
-        if not robot and first['body_name'] in options['container_names']:
-            # Five open-top slabs. Assign each source convex part to one side,
-            # then enclose that entire part; every source volume remains covered.
-            low = np.min([b[0] for b in boxes], axis=0)
-            high = np.max([b[1] for b in boxes], axis=0)
-            extent = np.maximum(high - low, 1.e-8)
-            sides = {}
-            for j, (a, z) in enumerate(boxes):
-                distances = np.r_[(a - low) / extent, (high - z) / extent]
-                thickness = (z - a) / extent
-                score = distances + np.r_[thickness, thickness]
-                score[5] = np.inf  # No top/lid slab.
-                side = int(np.argmin(score))
-                sides.setdefault(side, []).append(j)
-            bins = list(sides.values())
-        for selection in bins:
-            selected = [members[j] for j in selection]
-            low = np.min([boxes[j][0] for j in selection], axis=0)
-            high = np.max([boxes[j][1] for j in selection], axis=0)
-            item = dict(id=len(output), body=first['body'], robot=robot,
-                        name=f'proxy_{len(output)}', body_name=first['body_name'],
-                        source_geoms=[int(geoms[j]['id']) for j in selected],
-                        source_index=selected[0])
-            if robot:
-                if first['body_name'].startswith('robotiq_2f85') and first['body_name'].endswith('_pad'):
-                    spheres = [s for j in selected for s in
-                               (_cover_convex_mesh(geoms[j], min(cell, .012), point_cache)
-                                if geoms[j]['kind'] == 'mesh' else _gripper_spheres(geoms[j], templates))]
-                elif first['body_name'].startswith('robotiq_2f85'):
-                    spheres = [s for j in selected for s in _gripper_spheres(geoms[j], templates)]
-                elif (len(selected) == 1 and first['kind'] == 'mesh'
-                      and first['body'] not in payload_bodies
-                      and (first['body_name'] in mesh_links or first['name'] in mesh_sizes)):
-                    mesh_cell = min(cell, mesh_sizes.get(first['name'], cell))
-                    spheres = _cover_convex_mesh(first, mesh_cell, point_cache)
-                elif len(selected) == 1 and first['kind'] == 'sphere':
-                    transform = np.asarray(first['matrix'])
-                    spheres = [dict(center=transform[:3, 3].tolist(), radius=float(first['size'][0]))]
-                elif len(selected) == 1 and first['kind'] in ('cylinder', 'capsule'):
-                    radius, half = first['size'][:2]
-                    count = max(1, int(np.ceil(2 * half / cell)))
-                    transform = np.asarray(first['matrix'])
-                    axial = -half + (np.arange(count) + .5) * 2 * half / count
-                    if first['kind'] == 'capsule':
-                        axial = np.r_[-half, axial, half]
-                    cover_radius = float(np.hypot(radius, half / count))
-                    centers = np.c_[np.zeros(len(axial)), np.zeros(len(axial)), axial]
-                    centers = centers @ transform[:3, :3].T + transform[:3, 3]
-                    spheres = [dict(center=c.tolist(), radius=cover_radius) for c in centers]
+    reused_geometry = False
+    output = None
+    if geometry_template is not None:
+        by_id = {g['id']: i for i, g in enumerate(geoms)}
+        candidate = geometry_template['geometries']
+        valid = sorted(x for g in candidate for x in g['source_geoms']) == sorted(by_id)
+        for group in candidate:
+            indices = [by_id[x] for x in group['source_geoms']] if valid else []
+            if indices and any(not np.array_equal(limits[indices[0]], limits[i]) for i in indices[1:]):
+                valid = False
+        if valid:
+            reused_geometry = True
+            output = [dict(item) for item in candidate]
+            for group in output:
+                group['source_index'] = by_id[group['source_geoms'][0]]
+                if not group['robot']:
+                    group['matrix'] = (np.asarray(raw['body_world'][str(group['body'])]) @
+                                       np.asarray(group['local_matrix'])).tolist()
+    if output is None:
+        output = []
+        for (_, robot, _, _), members in groups.items():
+            first = geoms[members[0]]
+            body_world = np.asarray(raw['body_world'][str(first['body'])], dtype=float)
+            # Cache body-local covers independently of policy and payload membership.
+            # A policy split changes member IDs and therefore cannot reuse a merged cover.
+            shapes = []
+            for i in members:
+                geom = geoms[i]
+                local = np.asarray(geom['matrix'])
+                if not robot:
+                    local = np.linalg.inv(body_world) @ local
+                shape = {k: v for k, v in geom.items() if k != 'matrix'}
+                shape['matrix'] = local.tolist()
+                if 'file_path' in geom:
+                    shape['mesh_sha256'] = sha256(Path(geom['file_path']).read_bytes()).hexdigest()
+                shapes.append(shape)
+            cover_key = ('body-cover', _digest([shapes, options, arm_model, first['body'] in payload_bodies]))
+            cached_cover = point_cache.get(cover_key)
+            if cached_cover is not None:
+                for cached in cached_cover:
+                    item = dict(cached)
+                    item['source_index'] = next(i for i in members if geoms[i]['id'] == item['source_geoms'][0])
+                    item['id'] = len(output)
+                    item['name'] = f"proxy_{len(output)}"
+                    if not robot:
+                        item['matrix'] = (body_world @ np.asarray(item['local_matrix'])).tolist()
+                    output.append(item)
+                continue
+            cover_start = len(output)
+            boxes = []
+            for i in members:
+                g = geoms[i]
+                transform = np.asarray(g['matrix'], dtype=float)
+                if not robot:
+                    transform = np.linalg.inv(body_world) @ transform
+                points = _local_points(g, point_cache) @ transform[:3, :3].T + transform[:3, 3]
+                boxes.append((points.min(axis=0), points.max(axis=0)))
+            bins = [list(range(len(boxes)))]
+            if not robot and first['body_name'] in options['container_names']:
+                # Five open-top slabs. Assign each source convex part to one side,
+                # then enclose that entire part; every source volume remains covered.
+                low = np.min([b[0] for b in boxes], axis=0)
+                high = np.max([b[1] for b in boxes], axis=0)
+                extent = np.maximum(high - low, 1.e-8)
+                sides = {}
+                for j, (a, z) in enumerate(boxes):
+                    distances = np.r_[(a - low) / extent, (high - z) / extent]
+                    thickness = (z - a) / extent
+                    score = distances + np.r_[thickness, thickness]
+                    score[5] = np.inf  # No top/lid slab.
+                    side = int(np.argmin(score))
+                    sides.setdefault(side, []).append(j)
+                bins = list(sides.values())
+            for selection in bins:
+                selected = [members[j] for j in selection]
+                low = np.min([boxes[j][0] for j in selection], axis=0)
+                high = np.max([boxes[j][1] for j in selection], axis=0)
+                item = dict(id=len(output), body=first['body'], robot=robot,
+                            name=f'proxy_{len(output)}', body_name=first['body_name'],
+                            source_geoms=[int(geoms[j]['id']) for j in selected],
+                            source_index=selected[0])
+                if robot:
+                    if first['body_name'].startswith('robotiq_2f85') and first['body_name'].endswith('_pad'):
+                        spheres = [s for j in selected for s in
+                                   (_cover_convex_mesh(geoms[j], min(cell, .012), point_cache)
+                                    if geoms[j]['kind'] == 'mesh' else _gripper_spheres(geoms[j], templates, point_cache))]
+                    elif first['body_name'].startswith('robotiq_2f85'):
+                        spheres = [s for j in selected for s in _gripper_spheres(geoms[j], templates, point_cache)]
+                    elif (len(selected) == 1 and first['kind'] == 'mesh'
+                          and first['body'] not in payload_bodies
+                          and (first['body_name'] in mesh_links or first['name'] in mesh_sizes)):
+                        mesh_cell = min(cell, mesh_sizes.get(first['name'], cell))
+                        spheres = _cover_convex_mesh(first, mesh_cell, point_cache)
+                    elif len(selected) == 1 and first['kind'] == 'sphere':
+                        transform = np.asarray(first['matrix'])
+                        spheres = [dict(center=transform[:3, 3].tolist(), radius=float(first['size'][0]))]
+                    elif len(selected) == 1 and first['kind'] in ('cylinder', 'capsule'):
+                        radius, half = first['size'][:2]
+                        count = max(1, int(np.ceil(2 * half / cell)))
+                        transform = np.asarray(first['matrix'])
+                        axial = -half + (np.arange(count) + .5) * 2 * half / count
+                        if first['kind'] == 'capsule':
+                            axial = np.r_[-half, axial, half]
+                        cover_radius = float(np.hypot(radius, half / count))
+                        centers = np.c_[np.zeros(len(axial)), np.zeros(len(axial)), axial]
+                        centers = centers @ transform[:3, :3].T + transform[:3, 3]
+                        spheres = [dict(center=c.tolist(), radius=cover_radius) for c in centers]
+                    else:
+                        spheres = _cover_box(low, high, cell)
+                    item.update(kind='sphere_set', size=[0., 0., 0.], matrix=np.eye(4).tolist(), spheres=spheres)
                 else:
-                    spheres = _cover_box(low, high, cell)
-                item.update(kind='sphere_set', size=[0., 0., 0.], matrix=np.eye(4).tolist(), spheres=spheres)
-            else:
-                local = np.eye(4); local[:3, 3] = (low + high) / 2
-                item.update(kind='box', size=((high - low) / 2 + 1.e-8).tolist(),
-                            local_matrix=local.tolist(), matrix=(body_world @ local).tolist())
-            output.append(item)
-    policy = deepcopy(raw['policy'])
+                    local = np.eye(4); local[:3, 3] = (low + high) / 2
+                    item.update(kind='box', size=((high - low) / 2 + 1.e-8).tolist(),
+                                local_matrix=local.tolist(), matrix=(body_world @ local).tolist())
+                output.append(item)
+            point_cache[cover_key] = [dict(item) for item in output[cover_start:]]
+            if len(point_cache) > 2048:
+                point_cache.pop(next(iter(point_cache)))
+    policy = dict(raw['policy'])
     policy.update(allowed_pairs=[], distance_overrides=[], arm_environment_pairs=[],
                   source_fingerprint=policy['fingerprint'])
     old_arm = {tuple(sorted(p)) for p in raw['policy'].get('arm_environment_pairs', [])}
@@ -328,7 +403,9 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
                   maximum_box_cover_extra_m=float(np.sqrt(3) * cell / 2))
     policy['fingerprint'] = _digest([policy, output, report])
     result = {**raw, 'geometries': output, 'policy': policy, 'planning_proxy': report}
-    if profile and profile.get('convex_self_pairs'):
+    if reused_geometry and 'convex_self' in geometry_template:
+        result['convex_self'] = deepcopy(geometry_template['convex_self'])
+    elif profile and profile.get('convex_self_pairs'):
         result['convex_self'] = _convex_self_model(profile['convex_self_pairs'], geoms, output,
                                                   point_cache, payload_bodies)
     return result
@@ -340,7 +417,8 @@ class PlanningProxy:
     _COMPILED_FIELDS = ('snapshot', 'spheres', 'sphere_bodies', 'sphere_geoms',
         'sphere_groups', 'group_counts', 'group_starts', 'group_radii',
         'self_pairs', 'self_pair_groups', 'self_group_limits', 'world_pairs',
-        'world_pair_groups', 'world_group_limits', 'world_half', 'source_geometries', 'source_limits')
+        'world_pair_groups', 'world_group_limits', 'world_half', 'source_geometries', 'source_limits',
+        '_base_proxy_policy', '_lift_base_limits', '_applied_lift_bounds', '_geometry_key')
 
     def __init__(self, checker, options=None):
         self.checker = checker
@@ -353,6 +431,7 @@ class PlanningProxy:
         self._scope_state = None
         self._structure_key = None
         self._compiled = OrderedDict()
+        self._geometry_key = None
         self.stats = dict(builds=0, structure_hits=0, state_refreshes=0, configurations=0, path_queries=0, path_hits=0)
 
     def prepare(self, constraints, *, allowed_geom_ids=None, gripper_width=None):
@@ -366,7 +445,10 @@ class PlanningProxy:
         if key != self._key:
             self._paths.clear()
             self._key = None
-            structure_key = (planning_signature(checker.backend, checker, include_state=False), *key[1:])
+            # Proxy-measured gaps change thresholds only. Source pair rules,
+            # geometry and attachment identity remain in this signature.
+            structure_key = (planning_signature(checker.backend, checker,
+                include_state=False, include_proxy_bounds=False), key[1], *key[3:])
             if structure_key != self._structure_key and structure_key in self._compiled:
                 for name, value in self._compiled[structure_key].items():
                     setattr(self, name, value)
@@ -377,12 +459,12 @@ class PlanningProxy:
                 snapshot = export_runtime(checker.backend, checker, constraints, _raw=True,
                     gripper_width=gripper_width, allowed_geom_ids=allowed_geom_ids,
                     _template=self.snapshot)
-                # Geometry and effective pair limits are unchanged, but neither
-                # world poses nor robot/gripper/payload kinematics may be reused.
-                snapshot['policy'] = deepcopy(snapshot['policy'])
+                # Geometry/source rules are unchanged. Refresh transforms and
+                # apply current proxy clearance bounds without rebuilding shapes.
+                snapshot['policy'] = self._policy_for_lift_bounds()
                 snapshot['policy']['scene_revision'] = int(getattr(checker, 'scene_revision', 0))
                 snapshot['policy']['fingerprint'] = _digest([
-                    snapshot['policy']['source_fingerprint'], snapshot['policy']['scene_revision'],
+                    snapshot['policy']['fingerprint'], snapshot['policy']['scene_revision'],
                     snapshot['geometries'], snapshot['bodies']])
                 self.snapshot = snapshot
                 self.geometries = snapshot['geometries']
@@ -390,12 +472,28 @@ class PlanningProxy:
                 self.world = [g for g in self.geometries if not g['robot']]
                 self.world_centers = np.array([np.asarray(g['matrix'])[:3, 3] for g in self.world]).reshape(-1, 3)
                 self.world_rotations = np.array([np.asarray(g['matrix'])[:3, :3] for g in self.world]).reshape(-1, 3, 3)
+                if self._applied_lift_bounds != self.lift_bounds:
+                    self._compile_pair_limits(thresholds_only=True)
                 self._key = key
                 self.stats['state_refreshes'] += 1
                 return self.snapshot
+            geometry_key = (_geometry_signature(checker), key[1])
+            geometry_template = self.snapshot if geometry_key == self._geometry_key else None
             raw = export_runtime(checker.backend, checker, constraints, _raw=True,
-                                 gripper_width=gripper_width, allowed_geom_ids=allowed_geom_ids)
-            snapshot = simplify_snapshot(raw, self.options, point_cache=self._point_cache, lift_bounds=self.lift_bounds)
+                                 gripper_width=gripper_width, allowed_geom_ids=allowed_geom_ids,
+                                 _source_template=list(self.source_geometries.values()) if geometry_template is not None else None)
+            snapshot = simplify_snapshot(raw, self.options, point_cache=self._point_cache,
+                                         geometry_template=geometry_template)
+            self._geometry_key = geometry_key
+            self._base_proxy_policy = dict(snapshot['policy'])
+            base_overrides = {tuple(sorted((a, b))): value
+                              for a, b, value in raw['policy'].get('base_distance_overrides', [])}
+            self._lift_base_limits = {
+                _pair_key(a, b): (a['id'], b['id'], base_overrides.get(
+                    tuple(sorted((a['source_geoms'][0], b['source_geoms'][0]))), raw['policy']['safety_distance']))
+                for i, a in enumerate(snapshot['geometries']) for b in snapshot['geometries'][i + 1:]
+                if a['robot'] or b['robot']}
+            snapshot['policy'] = self._policy_for_lift_bounds()
             self.source_geometries = {g['id']: g for g in raw['geometries']}
             source_limits = _limits(raw['policy'], raw['geometries'])
             self.source_limits = {(a['id'], b['id']): source_limits[i, j]
@@ -418,21 +516,7 @@ class PlanningProxy:
                 radii = np.array([s['radius'] for s in group['spheres']])
                 group_radii.append(np.max(np.linalg.norm(local-local.mean(axis=0),axis=1)+radii))
             self.group_radii = np.array(group_radii)
-            limits = _limits(snapshot['policy'], self.geometries)
-            aa, bb = np.triu_indices(len(self.spheres), 1)
-            values = limits[self.sphere_geoms[aa], self.sphere_geoms[bb]]
-            keep = np.isfinite(values)
-            self.self_pairs = aa[keep], bb[keep], values[keep]
-            self.self_pair_groups = self.sphere_groups[aa[keep]] * len(self.robots) + self.sphere_groups[bb[keep]]
-            group_ids = np.array([g['id'] for g in self.robots], dtype=int)
-            self.self_group_limits = limits[np.ix_(group_ids, group_ids)]
-            aa, bb = np.indices((len(self.spheres), len(self.world))).reshape(2, -1)
-            world_ids = np.array([g['id'] for g in self.world], dtype=int)
-            values = limits[self.sphere_geoms[aa], world_ids[bb]]
-            keep = np.isfinite(values)
-            self.world_pairs = aa[keep], bb[keep], values[keep]
-            self.world_pair_groups = self.sphere_groups[aa[keep]] * len(self.world) + bb[keep]
-            self.world_group_limits = limits[np.ix_(group_ids, world_ids)]
+            self._compile_pair_limits()
             self.world_centers = np.array([np.asarray(g['matrix'])[:3, 3] for g in self.world]).reshape(-1, 3)
             self.world_rotations = np.array([np.asarray(g['matrix'])[:3, :3] for g in self.world]).reshape(-1, 3, 3)
             self.world_half = np.array([g['size'] for g in self.world]).reshape(-1, 3)
@@ -444,6 +528,60 @@ class PlanningProxy:
                 self._compiled.popitem(last=False)
             self.stats['builds'] += 1
         return self.snapshot
+
+    def _policy_for_lift_bounds(self):
+        # Immutable source pair lists can be shared internally. Only thresholds,
+        # fingerprints and revision metadata change; public exports are deep copies.
+        policy = dict(self._base_proxy_policy)
+        # Start from the unmodified policy on every update, including scope exit.
+        overrides = {tuple(sorted((a, b))): value for a, b, value in policy['distance_overrides']}
+        allowed = {tuple(sorted(pair)) for pair in policy['allowed_pairs']}
+        for key, bound in self.lift_bounds.items():
+            entry = self._lift_base_limits.get(key)
+            if entry is None:
+                continue
+            first, second, base_limit = entry
+            pair = tuple(sorted((first, second)))
+            if pair in allowed:
+                continue
+            limit = min(base_limit, bound)
+            if limit == policy['safety_distance']:
+                overrides.pop(pair, None)
+            else:
+                overrides[pair] = float(limit)
+        policy['distance_overrides'] = [[a, b, limit] for (a, b), limit in sorted(overrides.items())]
+        policy['fingerprint'] = _digest([self._base_proxy_policy['fingerprint'], policy['distance_overrides']])
+        return policy
+
+    def _compile_pair_limits(self, *, thresholds_only=False):
+        limits = _limits(self.snapshot['policy'], self.geometries)
+        if thresholds_only:
+            # Lift bounds modify finite distances, never the allowed-pair topology.
+            aa, bb, _ = self.self_pairs
+            self.self_pairs = aa, bb, limits[self.sphere_geoms[aa], self.sphere_geoms[bb]]
+            aa, bb, _ = self.world_pairs
+            world_ids = np.array([g['id'] for g in self.world], dtype=int)
+            self.world_pairs = aa, bb, limits[self.sphere_geoms[aa], world_ids[bb]]
+            group_ids = np.array([g['id'] for g in self.robots], dtype=int)
+            self.self_group_limits = limits[np.ix_(group_ids, group_ids)]
+            self.world_group_limits = limits[np.ix_(group_ids, world_ids)]
+            self._applied_lift_bounds = dict(self.lift_bounds)
+            return
+        aa, bb = np.triu_indices(len(self.spheres), 1)
+        values = limits[self.sphere_geoms[aa], self.sphere_geoms[bb]]
+        keep = np.isfinite(values)
+        self.self_pairs = aa[keep], bb[keep], values[keep]
+        self.self_pair_groups = self.sphere_groups[aa[keep]] * len(self.robots) + self.sphere_groups[bb[keep]]
+        group_ids = np.array([g['id'] for g in self.robots], dtype=int)
+        self.self_group_limits = limits[np.ix_(group_ids, group_ids)]
+        aa, bb = np.indices((len(self.spheres), len(self.world))).reshape(2, -1)
+        world_ids = np.array([g['id'] for g in self.world], dtype=int)
+        values = limits[self.sphere_geoms[aa], world_ids[bb]]
+        keep = np.isfinite(values)
+        self.world_pairs = aa[keep], bb[keep], values[keep]
+        self.world_pair_groups = self.sphere_groups[aa[keep]] * len(self.world) + bb[keep]
+        self.world_group_limits = limits[np.ix_(group_ids, world_ids)]
+        self._applied_lift_bounds = dict(self.lift_bounds)
 
     def export_runtime(self, constraints):
         return deepcopy(self.prepare(constraints))

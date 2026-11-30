@@ -19,7 +19,7 @@ def matrix(position, rotation) -> np.ndarray:
 
 
 def export_runtime(runtime, checker, constraints: dict, cache_dir=None, *, _raw=False,
-                   gripper_width=None, allowed_geom_ids=None, _template=None) -> dict:
+                   gripper_width=None, allowed_geom_ids=None, _template=None, _source_template=None) -> dict:
     """Snapshot one motion without modifying the simulator or live policy."""
     import mujoco
 
@@ -130,7 +130,7 @@ def export_runtime(runtime, checker, constraints: dict, cache_dir=None, *, _raw=
                 limit=np.asarray(runtime.joint_limits[active[joint]]).tolist())
         bodies.append(entry)
     geometries = []
-    for geom in (() if _template is not None else checker.geoms):
+    for geom in (() if _template is not None or _source_template is not None else checker.geoms):
         body = int(model.geom_bodyid[geom])
         kind = int(model.geom_type[geom])
         entry = {'id': int(geom), 'body': body, 'robot': body in assembly,
@@ -157,6 +157,15 @@ def export_runtime(runtime, checker, constraints: dict, cache_dir=None, *, _raw=
         else:
             raise ConversionError(f'Unsupported runtime collision geometry: {entry["name"]}/{kind}')
         geometries.append(entry)
+    if _source_template is not None:
+        for original in _source_template:
+            entry = dict(original)
+            geom = entry['id']
+            body = int(model.geom_bodyid[geom])
+            entry['robot'] = body in assembly
+            pose = matrix(data.geom_xpos[geom], data.geom_xmat[geom])
+            entry['matrix'] = (np.linalg.inv(world[body]) @ pose if entry['robot'] else pose).tolist()
+            geometries.append(entry)
     if _template is not None:
         from copy import deepcopy
         geometries = deepcopy(_template['geometries'])

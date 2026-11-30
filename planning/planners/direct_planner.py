@@ -71,10 +71,14 @@ class DirectPlanner:
                     details={"location": "goal", "contacts": list(goal_check.contacts)},
                 )
             endpoint_check_s = time.perf_counter() - endpoint_started
-        # Keep the exported joint trajectory dense enough for actuator
-        # tracking and route recording.  This is a per-joint max increment.
+        # Geometric knots are independent of the later 500 Hz control samples.
+        # Linear motion can use coarser knots while keeping collision checks.
         densify_started = time.perf_counter()
-        waypoints = _densify(source, max_step=0.04)
+        joint_step = 0.04
+        if path_request["path_type"] == "linear":
+            from execution.config import linear_sampling_settings
+            _, joint_step = linear_sampling_settings(move_request)
+        waypoints = _densify(source, max_step=joint_step)
         densify_s = time.perf_counter() - densify_started
         path_check_s = 0.0
         if move_request["constraints"]["avoid_collision"]:
@@ -104,6 +108,9 @@ class DirectPlanner:
                     "endpoint_collision_check": endpoint_check_s,
                     "endpoint_collision_prechecked": bool(path_request.get('endpoint_collision_prechecked', False)),
                     "path_densification": densify_s,
+                    "joint_step_rad": joint_step,
+                    "source_waypoint_count": len(source),
+                    "densified_waypoint_count": len(waypoints),
                     "direct_path_collision_check": path_check_s,
                     "collision_resolution_rad": collision_resolution,
                 },

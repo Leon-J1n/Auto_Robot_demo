@@ -53,6 +53,8 @@ def apply_default_scene_settings(scene, global_config=None):
     defaults = deepcopy(DEFAULT_SCENE_SETTINGS)
     defaults['move_defaults']['constraints'].update(config['motion'])
     defaults['trajectory'] = deepcopy(config['trajectory'])
+    if 'linear_sampling' in config['planning']:
+        defaults['move_defaults']['planning']['linear_sampling'] = deepcopy(config['planning']['linear_sampling'])
     for key, value in defaults.items():
         current = result.get(key)
         if not isinstance(current, dict):

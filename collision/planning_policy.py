@@ -14,7 +14,7 @@ import numpy as np
 from demo.interaction.carrying_safety import payload_pair_limit
 
 
-def planning_signature(runtime, checker, *, include_state=True) -> str:
+def planning_signature(runtime, checker, *, include_state=True, include_proxy_bounds=True) -> str:
     """Hash exact validation state, or reusable model/policy inputs only.
 
     Omitting state never authorizes reuse of a collision result: FK, world poses,
@@ -22,7 +22,8 @@ def planning_signature(runtime, checker, *, include_state=True) -> str:
     """
     digest = hashlib.sha256()
     digest.update(repr(getattr(getattr(checker, 'planning_proxy', None), 'options', None)).encode())
-    digest.update(repr(getattr(getattr(checker, 'planning_proxy', None), 'lift_bounds', None)).encode())
+    if include_proxy_bounds:
+        digest.update(repr(getattr(getattr(checker, 'planning_proxy', None), 'lift_bounds', None)).encode())
     for owner, names in ((runtime.data, ('qpos', 'mocap_pos', 'mocap_quat') if include_state else ()),
             (runtime.model, ('qpos0', 'body_mocapid', 'body_pos', 'body_quat', 'body_parentid', 'jnt_pos', 'jnt_axis',
                 'jnt_type', 'jnt_range', 'site_pos', 'site_quat', 'geom_pos', 'geom_quat',
@@ -56,6 +57,39 @@ def planning_signature(runtime, checker, *, include_state=True) -> str:
     digest.update(repr([(obj.get('object_id_in_scene'), obj.get('object_name_in_scene'))
                         for obj in scene.get('objects', ())]).encode())
     return digest.hexdigest()
+
+def _pair_topology(checker):
+    """Cache exact geometry/body relations; policy and poses are applied later."""
+    model = checker.backend.model
+    geoms = np.asarray(checker.geoms, dtype=int)
+    bodies = np.asarray(model.geom_bodyid)[geoms]
+    welds = np.asarray(model.body_weldid)[bodies]
+    key = (id(model), geoms.tobytes(), bodies.tobytes(), welds.tobytes(),
+           frozenset(checker.robot_bodies), frozenset(checker.adjacent),
+           frozenset(checker.excluded), tuple(checker.body_names),
+           frozenset(checker.tool_geoms), frozenset(checker.dynamic_names))
+    cached = getattr(checker, '_frozen_pair_topology', None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    i, j = np.triu_indices(len(geoms), 1)
+    a, b, ba, bb = geoms[i], geoms[j], bodies[i], bodies[j]
+    robot_a = np.isin(ba, list(checker.robot_bodies))
+    robot_b = np.isin(bb, list(checker.robot_bodies))
+    gripper = np.array([name.startswith('robotiq_2f85') for name in checker.body_names])
+    adjacent = {tuple(sorted(pair)) for pair in checker.adjacent}
+    excluded = {tuple(sorted(pair)) for pair in checker.excluded}
+    # Body-pair predicates are evaluated once per unique body pair, not per mesh part.
+    relation = {}
+    for x, y in set(zip(ba.tolist(), bb.tolist())):
+        relation[x, y] = (tuple(sorted((int(model.body_weldid[x]), int(model.body_weldid[y])))) in adjacent
+                         or tuple(sorted((x, y))) in excluded)
+    rigid = (ba == bb) | ((robot_a & robot_b) & ((welds[i] == welds[j]) |
+                     np.array([relation[x, y] for x, y in zip(ba, bb)])))
+    result = (a, b, ba, bb, robot_a, robot_b, rigid,
+              robot_a & robot_b & gripper[ba] & gripper[bb])
+    checker._frozen_pair_topology = (key, result)
+    return result
+
 
 def freeze_policy(checker, joints, safety_distance: float, *, avoid_collision: bool = True,
                   gripper_width=None, allowed_geom_ids=None) -> tuple[dict, object]:
@@ -133,60 +167,46 @@ def freeze_policy(checker, joints, safety_distance: float, *, avoid_collision: b
         or int(model.geom_bodyid[g]) in attached_bodies
     }
     lift_ignored = getattr(checker, '_lift_ignored_payload_geoms', ())
-    def named_allowance(body):
-        while body:
-            if checker.body_names[body] in allowed_names:
-                return True
-            body = int(model.body_parentid[body])
-        return False
-    def internal_gripper_body_pair(first, second):
-        """Return true only for contacts inside the Robotiq mechanism.
-
-        The reviewed Robotiq templates contain several links whose MuJoCo
-        parent is not their immediate mechanical neighbour (notably the
-        coupler/spring links).  Relying only on parent-child ancestry therefore
-        misses valid structural contacts and makes the planning proxy reject
-        every endpoint.  Both bodies must belong to the named gripper; arm or
-        environment contacts never qualify.
-        """
-        names = (checker.body_names[int(first)], checker.body_names[int(second)])
-        return (int(first) in checker.robot_bodies and int(second) in checker.robot_bodies
-                and all(name.startswith('robotiq_2f85') for name in names))
-    for index, a in enumerate(checker.geoms):
-        ba = int(model.geom_bodyid[a])
-        for b in checker.geoms[index + 1:]:
-            bb = int(model.geom_bodyid[b])
-            if not ({ba, bb} & planned_bodies):
-                continue  # Environment/environment pairs never enter the planning model.
-            pair = frozenset((a, b))
-            if (internal_gripper_body_pair(ba, bb)
-                    or not avoid_collision or a in lift_ignored or b in lift_ignored
-                    or pair in getattr(checker, '_arm_environment_geom_pairs', ())):
-                ignore = True
-            elif a in moving or b in moving:
-                ignore = pair not in articulated
-            else:
-                robot_pair = ba in checker.robot_bodies and bb in checker.robot_bodies
-                rigid = frozenset((int(model.body_weldid[ba]), int(model.body_weldid[bb])))
-                ignore = (ba == bb or (robot_pair and (
-                    model.body_weldid[ba] == model.body_weldid[bb]
-                    or rigid in checker.adjacent or frozenset((ba, bb)) in checker.excluded))
-                    or named_allowance(ba) or named_allowance(bb)
-                    or (not ({ba, bb} & checker.robot_bodies) and held_body not in (ba, bb)))
-            if ignore:
-                allowed.append([int(a), int(b)])
-                continue
-            limit = payload_pair_limit(safety_distance, getattr(checker, 'carrying_safety_distance', 0.),
-                                       ba, bb, attached_bodies, checker.robot_bodies,
-                                       support=articulated.get(pair, False))
-            if limit != float(safety_distance):
-                base_thresholds.append([int(a), int(b), limit])
-            initial = getattr(checker, '_lift_clearance_pairs', {}).get(pair)
-            if initial is not None:
-                bound = initial - 1e-6 if initial < 0 else max(0., initial - 1e-6)
-                limit = min(limit, float(bound))
-            if limit != float(safety_distance):
-                thresholds.append([int(a), int(b), limit])
+    body_ids = {int(model.geom_bodyid[g]) for g in checker.geoms}
+    named_bodies = set()
+    for body in body_ids:
+        ancestor = body
+        while ancestor:
+            if checker.body_names[ancestor] in allowed_names:
+                named_bodies.add(body)
+                break
+            ancestor = int(model.body_parentid[ancestor])
+    aa, zz, ba, bb, robot_a, robot_b, rigid, internal = _pair_topology(checker)
+    relevant = np.isin(ba, list(planned_bodies)) | np.isin(bb, list(planned_bodies))
+    moving_pair = np.isin(aa, list(moving)) | np.isin(zz, list(moving))
+    articulated_keys = set(articulated)
+    dynamic_ignored = np.fromiter((frozenset((int(a), int(b))) not in articulated_keys
+                                  for a, b in zip(aa[moving_pair], zz[moving_pair])), dtype=bool)
+    ignored = rigid | np.isin(ba, list(named_bodies)) | np.isin(bb, list(named_bodies))
+    ignored |= ~(robot_a | robot_b) & (ba != held_body) & (bb != held_body)
+    ignored[moving_pair] = dynamic_ignored
+    ignored |= internal | np.isin(aa, list(lift_ignored)) | np.isin(zz, list(lift_ignored))
+    arm_pairs = getattr(checker, '_arm_environment_geom_pairs', ())
+    if arm_pairs:
+        ignored |= np.fromiter((frozenset((int(a), int(b))) in arm_pairs for a, b in zip(aa, zz)), dtype=bool)
+    if not avoid_collision:
+        ignored[:] = True
+    allowed = np.column_stack((aa[relevant & ignored], zz[relevant & ignored])).tolist()
+    for a, b, first_body, second_body in zip(aa[relevant & ~ignored], zz[relevant & ~ignored],
+                                            ba[relevant & ~ignored], bb[relevant & ~ignored]):
+        a, b = int(a), int(b)
+        pair = frozenset((a, b))
+        limit = payload_pair_limit(safety_distance, getattr(checker, 'carrying_safety_distance', 0.),
+                                   int(first_body), int(second_body), attached_bodies, checker.robot_bodies,
+                                   support=articulated.get(pair, False))
+        if limit != float(safety_distance):
+            base_thresholds.append([a, b, limit])
+        initial = getattr(checker, '_lift_clearance_pairs', {}).get(pair)
+        if initial is not None:
+            bound = initial - 1e-6 if initial < 0 else max(0., initial - 1e-6)
+            limit = min(limit, float(bound))
+        if limit != float(safety_distance):
+            thresholds.append([a, b, limit])
     result = {
         'schema_version': 1, 'safety_distance': float(safety_distance),
         'avoid_collision': requested_avoid_collision, 'collision_override': not avoid_collision,

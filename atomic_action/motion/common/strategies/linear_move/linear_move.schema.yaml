@@ -13,7 +13,8 @@ input:
     type: float
     unit: meter
     range: [0.0001, 0.1]
-    default: 0.02
+    default: 0.03
+    description: Defaults to config/global.json planning.linear_sampling.cartesian_step_m; explicit request overrides it.
 
   orientation_mode:
     type: string

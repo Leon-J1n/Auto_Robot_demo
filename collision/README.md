@@ -46,6 +46,116 @@ link 名单（例如专用装饰 link），名称拼错会报错。`package_path
 尚未装配 OLS 资产的场景也可声明只含 `collision_geometry` 的 `RobotModelRef`；
 资源解析会补齐 URDF 和安装配置。
 
+### 可选 CuACD GPU 生成后端
+
+默认仍为 CoACD。可在机械臂 `RobotModelRef.collision_geometry` 或夹爪
+`GripperModel.collision_geometry` 中选择 CuACD；生成后仍使用相同的 OBJ/URDF，
+CPU 和 GPU 规划都可加载，不与 `demo.run_demo --gpu` 的规划模式绑定。
+
+```json
+{
+  "mode": "visual",
+  "backend": "cuacd",
+  "max_input_faces": 3000,
+  "max_convex_hulls": 8,
+  "max_vertices": 64,
+  "threshold": 0.05,
+  "cuacd": {
+    "preprocess_resolution": 64,
+    "pool_bytes": 2147483648,
+    "timeout_seconds": 120
+  }
+}
+```
+
+独立 mesh 调用为 `prepare_mesh(path, settings={"backend": "cuacd"})`。
+离线生成器 `demo.tools.generate_collision_assets` 的每个 job 同样在 `options`
+中指定 `backend`，支持一批任务分别选择不同后端。未指定或指定 `coacd`
+继续使用原算法和原 CoACD 缓存键。
+
+安装可选依赖：`.\.venv\Scripts\python.exe -m pip install -r requirements-collision-cuacd.txt`。
+要求 NVIDIA GPU/驱动及 Python >=3.10。PyPI 0.1.0 在本机 RTX 5060 Ti 的圆环
+分解中复现 CUDA 非法内存访问；本机改用上游提交
+`8aa697953cf00d97bd84af61c330dadc42f99383` 编译安装。该源码构建还需要
+CUDA Toolkit 和 C 编译器，运行已编译包时无需 Toolkit 或 PyTorch：
+
+```powershell
+# 在已配置 CUDA Toolkit 和 Visual Studio C 编译器的终端中执行。
+$env:CUACD_GPU_ARCHS = '120'  # 本机 Blackwell；其他显卡应设置对应架构。
+.\.venv\Scripts\python.exe -m pip install --force-reinstall --no-deps `
+  "cuacd @ git+https://github.com/eliphatfs/cuacd.git@8aa697953cf00d97bd84af61c330dadc42f99383"
+```
+
+适配器在源坐标缩放后归一化到最长边为 2，输出还原为原坐标。
+`threshold` 默认使用归一化单位；独立 mesh 的 `real_metric=true` 将米制阈值
+换算后传入。CuACD 使用独立的预处理分辨率和搜索参数，不映射 CoACD 的
+`mcts_*` / `resolution`。机械臂仍沿用强制预处理策略；独立 mesh 默认自动检查。
+GPU 特有参数可在 `cuacd` 中覆盖：`device`、`pool_bytes`、`timeout_seconds`、
+`preprocess_resolution`、`max_iters`、`width`、`width2`、`depth`、`quick_depth`、
+`max_n_cutting`、`n_concave_edges`、`decompose_components`、`merge_hulls`。
+
+每次实际分解在独立子进程运行，默认预留 2 GiB 显存，结束后释放；复杂资产可能
+需要提高预算。超时、GPU 错误或原生崩溃会明确失败，不退回 CoACD，不发布部分缓存。
+凸块合并、顶点预算和体积校验与 CoACD 共用。缓存包含后端、参数、包版本和
+CuACD Python/原生扩展/内核文件哈希，避免同版本的不同源码构建混用结果。
+CuACD 重跑结果可能不同，交付时应固定生成产物并验证凹槽、薄壁及接触几何。
+
+当 CuACD 超出凸块预算时，可选 `budget_merge_strategy: "min_volume_growth"`，
+逐步选择合并后新增凸包体积最小的一对；默认 `nearest_center` 保持旧结果不变。
+可在 `link_overrides` 为单个关节设置此策略。它只降低局部凸包体积增长，不能保证
+与 CoACD 的空间占据一致；仍须比较目标 link 的占据重合和任务碰撞结果。
+
+运行 GPU 几何回归（只生成资产，不执行机器人运动）：
+
+```powershell
+$env:ROBOT_AGENT_CUACD_GPU_TESTS = '1'
+.\.venv\Scripts\python.exe -B -m pytest tests/test_cuacd_collision.py -q
+```
+
+2026-11-30 本机 RTX 5060 Ti 实测上述修复版本：完整 UR3 机械臂首次生成
+CoACD 106.10 s / CuACD 20.66 s（含逐 link 子进程启动，约 5.1 倍）；缓存命中
+均约 0.018 s。结果分别为 55 / 53 个凸块，均满足每 link 8 块、每块 64 顶点
+且为有效实体，可由 MuJoCo 导入；源 URDF 未改写。真实 GPU 圆环回归验证了
+中心孔未被填满。但 UR3 各 link 的 CuACD 凸块体积之和约为 CoACD 的
+1.07–1.90 倍，受不同分解、重网格和顶点预算外包盒影响；速度提升不代表
+几何等价或窄缝通过率提高，因此仍作为可选后端，未替换默认碰撞几何。
+
+同日扩展到 OLS 中 UR5、UR10、Piper、CR5 的机械臂资产。以最终派生碰撞网格
+包围盒上 22³ 规则采样点的占据集合计算每个对应 link 的 IoU；这是粗略的体积
+相似度，不是表面距离或路径安全证明。默认 8 凸块 / 64 顶点下，各机器人的
+link IoU 中位数 / 最小值分别为：UR5 0.533 / 0.282、UR10 0.741 / 0.553、
+Piper 0.731 / 0.484、CR5 0.796 / 0.522。默认 CuACD 并不普遍等价。
+Piper 默认搜索在一个 link 上触发 CUDA 错误；降低搜索宽度和批量后完成该组
+比较。该故障不会回退到 CoACD。
+
+仅对低 IoU link 把 `max_vertices` 提高到 224 的 A/B 结果：UR10 forearm /
+upper-arm IoU 为 0.558→0.611 / 0.577→0.625；Piper link2 / link3 为
+0.483→0.742 / 0.528→0.779；CR5 Link3 / Link2 为 0.545→0.629 /
+0.562→0.666。相应 link 顶点数可从 32–64 升至约 100–570；Piper 两个
+link 超过 1000 顶点，碰撞查询成本会显著增加。UR5 wrist3 / wrist1 /
+upper-arm 在 4 GiB 池、较小并行批量及 224 顶点下只从 0.295 / 0.462 /
+0.532 提升到 0.351 / 0.520 / 0.557；将其凸块上限提高到 16 后又出现无效
+几何并被拒绝。提高顶点预算可减轻部分外包盒误差，但不能让所有资产等价，
+不应全局启用。
+
+`min_volume_growth` 预算合并只在 CuACD 原始凸块数量超过 link 上限时生效；
+CR5 的问题 link 本身只有 4 块，A/B 与默认结果相同。它不是绕过内部搜索差异
+或顶点上限外包盒的通用修复。推荐继续以 CoACD 为兼容基准，只对经过几何与
+任务回归验收的单独 link 配置 CuACD 及更高 `max_vertices`，并记录查询耗时。
+
+### UR10 实际仿真对照
+
+使用 `commands.004` 的 UR10「抓取 Apple 并放入 Basket」任务，分别以相同初始场景
+运行 CoACD 基线和 CuACD 碰撞 URDF。CoACD 完成 7/7 条指令；CuACD 默认、
+仅 forearm / upper-arm 提至 224 顶点、全部 link 提至 224 顶点三种配置，均在
+第 5 条 `approach(Basket)` 执行后失去 Apple 抓持，未进入 `put`。三种配置前四条
+指令均成功。运行时仍启用相同的 planning collision proxy，失败发生于 MuJoCo
+执行后的持物状态校验。每个配置各运行一次；这是一次观察，不是统计性结论，
+但足以说明当前 CuACD UR10 碰撞几何不能作为该任务的直接替换件。
+
+隔离的任务副本、输入场景和输出位于
+`.cache/cuacd-verification/ur10-sim-comparison/`；原始 request 和 scene 未修改。
+
 规划时先使用球代理/包围盒批量粗筛，仅对重叠候选调用源凸几何距离精检，
 覆盖机械臂自碰撞、环境及携带物体。沿用原来的允许碰撞对和安全距离；
 同一刚体内部、直接相邻 link 的过滤不会因切换碰撞资产而取消。
@@ -255,3 +365,13 @@ export COLLISION_BUNDLE_ALLOW_UNREVIEWED=1
 这个开关不会把候选包变成生产资产；审核完成后应移除该环境变量并重新运行校验。包的每个凸块和缓存证据都按 SHA256 校验，任何缺失或篡改都会 fail closed。
 
 新资产的标准流程是：固定 Docker/依赖和生成器 commit，收集 OLS 源文件及哈希，生成 manifest 和凸分解结果，运行独立验证器，再由控制端审核几何、碰撞对和回归场景，最后把 `review_status` 改为 `verified`。不要直接覆盖已有 `.cache`。
+
+### 抬升间隙更新与代理复用
+
+规划代理将已经捕获的源碰撞规则和代理测得的抬升间隙分开处理。仅 `PlanningProxy.lift_bounds` 变化时，复用几何、球体及配对索引，重新计算距离阈值并使路径结果缓存失效；不再次导出完整碰撞规则或加载/简化所有网格。退出抬升范围后从未修改的基础规则恢复阈值，新的有效阈值仍进入导出指纹。
+
+真实源规则、几何、携带对象或相关结构变化仍使用原有完整签名触发必要的重建。模型与状态的前后校验继续保留。夹爪备用包围体复用已加载顶点，凸网格球覆盖按顶点内容及覆盖尺寸缓存；修改网格文件内容会失效，不复用旧形状。
+
+撤退临时切换夹爪环境接触许可时，仍重新冻结当前碰撞规则，但只要源几何/装配签名一致且旧代理分组在新规则下保持等价，就复用已有几何代理。规则恢复也重新检查分组；如果规则变化要求拆分旧分组，则自动回退完整几何构建。路径结果缓存始终失效，更新后的配对关系和阈值用于 CPU 查询及导出，不能复用旧规则的判定结果。
+
+配对规则生成使用 `_pair_topology` 缓存源几何所属刚体、焊接关系、相邻连杆和内部夹爪关系。目标、携带对象及撤退许可变化时，对缓存配对数组应用当前规则，避免重新运行几何对的双重 Python 循环。模型身份、几何列表/归属、焊接关系、排除关系等发生变化时重新生成；运动状态和碰撞查询结果不在此缓存内。

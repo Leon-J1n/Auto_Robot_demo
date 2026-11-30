@@ -34,7 +34,8 @@ class LinearMove:
         start_position = np.asarray(context["current_pose"]["position"], dtype=float)
         goal_position = np.array([target["position"][key] for key in ("x", "y", "z")], dtype=float)
         orientation, hold_orientation = effective_orientation(request, context)
-        step = float(request["strategy_params"].get("cartesian_step", 0.02))
+        from execution.config import linear_sampling_settings
+        step, _ = linear_sampling_settings(request)
         count = max(2, int(np.ceil(np.linalg.norm(goal_position - start_position) / step)) + 1)
         params = request["strategy_params"]
         collision_resolution, _ = collision_sampling_settings(request)
@@ -149,7 +150,7 @@ class LinearMove:
         return {
             "path_type": "linear", "joint_waypoints": points, "start": points[0], "goal": points[-1],
             "orientation_constraint": {"enabled": hold_orientation, "orientation": orientation},
-            "diagnostics": {"ik": ik_diagnostics, "ik_branch_selection": {
+            "diagnostics": {"linear_sampling": {"cartesian_step_m": step, "ik_waypoint_count": count}, "ik": ik_diagnostics, "ik_branch_selection": {
                 "candidate_count": len(branch_seeds), "rejected": rejected, "selected_branch": selected_branch,
                 "evaluated_count": evaluated_count, "explicit_seed": seed_value is not None,
                 "exhaustive_search": exhaustive and seed_value is None,

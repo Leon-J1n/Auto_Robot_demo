@@ -217,7 +217,8 @@ def line_spec(converted, request, horizon):
     goal_rotation = Rotation.from_matrix(goal_matrix[:3, :3])
     start_rotation = Rotation.from_quat(start[3:][[1, 2, 3, 0]])
     distance = float(np.linalg.norm(goal_position - start[:3]))
-    step = float(request.get('strategy_params', {}).get('cartesian_step', 0.02))
+    from execution.config import linear_sampling_settings
+    step, _ = linear_sampling_settings(request)
     if not np.isfinite(step) or step <= 0:
         raise ValueError('cartesian_step must be positive and finite')
     if distance > (horizon - 1) * step + 1e-9:

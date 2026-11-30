@@ -85,6 +85,28 @@ class ProxyGeometryTests(unittest.TestCase):
         self.assertTrue(np.all((distances <= radii + 1.e-10).any(axis=1)))
         self.assertLess(len(spheres), len(_cover_box(np.zeros(3), np.full(3, .08), .02)))
 
+    def test_repeated_gripper_geometry_reuses_mesh_vertices(self):
+        import trimesh
+        from collision.proxy import _gripper_spheres
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'gripper.obj'
+            trimesh.creation.box(extents=(.02, .03, .04)).export(path)
+            geom = dict(kind='mesh', size=[1, 1, 1], file_path=str(path), matrix=np.eye(4).tolist())
+            cache = {}
+            with patch('trimesh.load', wraps=trimesh.load) as load:
+                first = _gripper_spheres(geom, {}, cache)
+                shifted = deepcopy(geom)
+                shifted['matrix'][0][3] = .1
+                second = _gripper_spheres(shifted, {}, cache)
+                self.assertEqual(load.call_count, 1)
+            np.testing.assert_allclose(np.array([s['center'] for s in second]) -
+                                       np.array([s['center'] for s in first]),
+                                       np.tile([.1, 0, 0], (len(first), 1)))
+            with patch('trimesh.load', wraps=trimesh.load) as load:
+                trimesh.creation.box(extents=(.04, .03, .04)).export(path)
+                _gripper_spheres(geom, {}, cache)
+                self.assertEqual(load.call_count, 1)
+
     def test_box_cover_contains_entire_cells(self):
         low, high = np.array([-.025,-.016,-.01]), np.array([.025,.016,.01])
         spheres = _cover_box(low, high, .02)
@@ -104,6 +126,16 @@ class ProxyGeometryTests(unittest.TestCase):
         self.assertNotIn([1,2],result['policy']['allowed_pairs'])
         raw['policy']['distance_overrides'] = [[11,12,-.001]]
         self.assertIn([1,2,-.001],simplify_snapshot(raw)['policy']['distance_overrides'])
+
+    def test_reused_geometry_rebuilds_if_new_policy_splits_a_group(self):
+        geoms = [geometry(10, 1, robot=True), geometry(11, 1, robot=True, center=(.1, 0, 0)), geometry(12, 2)]
+        raw = snapshot(geoms, allowed=[[10, 11]])
+        template = simplify_snapshot(raw)
+        changed = deepcopy(raw)
+        changed['policy']['allowed_pairs'].append([10, 12])
+        actual = simplify_snapshot(changed, geometry_template=template)
+        fresh = simplify_snapshot(changed)
+        self.assertEqual(actual, fresh)
 
     def test_open_container_slabs_cover_parts_without_filling_center(self):
         geoms=[geometry(0,1,robot=True,kind='sphere',size=(.01,0,0),center=(0,0,1))]
@@ -331,6 +363,61 @@ class ProxyQueryTests(unittest.TestCase):
         self.assertTrue(self.proxy.check(np.zeros(6),safety_distance=.003).in_collision)
         self.runtime.model.body_pos[-1,0]+=.01
         self.assertFalse(self.proxy.check(np.zeros(6),safety_distance=.003).in_collision)
+
+    def test_contact_allowance_reuses_shapes_but_refreshes_policy(self):
+        self.proxy.check(np.zeros(6), safety_distance=.003)
+        before = deepcopy(self.proxy.snapshot)
+        for allow in (True, False):
+            self.allow = allow
+            self.checker.allow_gripper_environment_contact = allow
+            with patch('collision.proxy._cover_box', side_effect=AssertionError('geometry rebuilt')):
+                self.proxy.prepare(dict(safety_distance=.003))
+            fresh = simplify_snapshot(self.raw(margin=.003))
+            self.assertEqual(self.proxy.snapshot['policy']['allowed_pairs'], fresh['policy']['allowed_pairs'])
+            self.assertEqual(self.proxy.snapshot['policy']['distance_overrides'], fresh['policy']['distance_overrides'])
+            self.assertEqual(self.proxy.snapshot['geometries'], fresh['geometries'])
+        self.assertEqual(self.proxy.snapshot['geometries'], before['geometries'])
+
+    def test_contact_target_change_keeps_local_geometry_and_updates_world_pose(self):
+        self.proxy.check(np.zeros(6), safety_distance=.003)
+        self.allow = True
+        self.checker.allowed_target_names = {'obstacle'}
+        self.runtime.contact_target = 'obstacle'
+        self.runtime.model.body_pos[-1, 1] += .1
+        with patch('collision.proxy._cover_box', side_effect=AssertionError('geometry rebuilt')):
+            snapshot = self.proxy.prepare(dict(safety_distance=.003))
+        fresh = simplify_snapshot(self.raw(margin=.003))
+        self.assertEqual(snapshot['geometries'], fresh['geometries'])
+        self.assertEqual(snapshot['policy']['allowed_pairs'], fresh['policy']['allowed_pairs'])
+
+    def test_lift_threshold_updates_reuse_geometry_and_match_fresh_build(self):
+        self.runtime.model.body_pos[-1] = [1.08, 0, 0]
+        self.checker._lift_clearance_pairs = {frozenset((0, 1)): .001}
+        self.proxy.capture_lift_clearance(.003)
+        builds = self.proxy.stats['builds']
+        spheres = self.proxy.spheres
+        result = self.proxy.check(np.zeros(6), safety_distance=.003)
+        self.assertFalse(result.in_collision)
+        self.assertEqual(self.proxy.stats['builds'], builds)
+        self.assertIs(self.proxy.spheres, spheres)
+        first = self.proxy.export_runtime(dict(safety_distance=.003))
+        self.proxy._key = None
+        self.proxy._structure_key = None
+        self.proxy._compiled.clear()
+        fresh = self.proxy.export_runtime(dict(safety_distance=.003))
+        self.assertEqual(first['geometries'], fresh['geometries'])
+        self.assertEqual(first['policy']['allowed_pairs'], fresh['policy']['allowed_pairs'])
+        self.assertEqual(first['policy']['distance_overrides'], fresh['policy']['distance_overrides'])
+        oracle = simplify_snapshot(self.raw(margin=.003), lift_bounds=self.proxy.lift_bounds)
+        self.assertEqual(fresh['policy']['distance_overrides'], oracle['policy']['distance_overrides'])
+        self.assertEqual(fresh['geometries'], oracle['geometries'])
+        relaxed_fingerprint = fresh['policy']['fingerprint']
+        builds = self.proxy.stats['builds']
+        self.proxy.lift_bounds.clear()
+        restored = self.proxy.check(np.zeros(6), safety_distance=.003)
+        self.assertTrue(restored.in_collision)
+        self.assertEqual(self.proxy.stats['builds'], builds)
+        self.assertNotEqual(self.proxy.snapshot['policy']['fingerprint'], relaxed_fingerprint)
 
     def test_broad_phase_matches_dense_with_multiple_robot_groups(self):
         # Every exported source must refer to a real MuJoCo geom now that
