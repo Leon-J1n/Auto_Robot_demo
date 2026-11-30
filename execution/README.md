@@ -158,3 +158,26 @@ $env:SIM_PLATFORM_LIBRARY = "libraries\simplatform\bin\sim_platform_c.dll"
 
 
 
+
+## TRAJ v3 轨迹导出
+
+`execution/output/trajectory_export.py` 的 `write_traj` / `write_traj_from_jsonl` 默认生成 TRAJ v3，调用参数与输出路径不变。后续执行生成的 `trajectories/execution.traj` 自动使用新版格式；已有 v2 文件不会自动重写。
+
+每个对象按 `RobotDriver.joint_sequence` 写入独立关节轨道（type 0），机械臂与夹爪分别使用各自的对象 ID，不再追加夹爪通道或填充到 7 维。普通物体及机器人整体位姿使用独立的 7 维轨道（type 1，位置与 xyzw 四元数），实测世界位姿转换到其声明的父级局部坐标。固定安装工具保留场景挂载关系，仅写入关节轨道；不根据抓取状态推测 Attach 事件。静止轨道可以省略，主机械臂关节轨道始终保留。
+
+关节采样优先读取 `scene_driver_joints`，其次按 `joint_names` 匹配主机械臂数据；多关节工具需要完整实测关节数据。缺帧保持上一值，显式零值正常写入。保留原有命令分段、帧率与首帧停顿设置。
+
+`validate_traj` 同时支持 v2 和 v3；v3 校验轨道顺序、数据长度、分段范围、有限数值及有效四元数。可使用项目 Python 环境运行：
+
+```powershell
+.\.venv\Scripts\python.exe -m execution.output.trajectory_export path\to\execution.traj
+```
+
+## 直线规划采样密度
+
+`config/global.json` 的 `planning.linear_sampling` 控制直线规划密度：
+
+- `cartesian_step_m: 0.03`：笛卡尔 IK 路点最大间隔 3 cm（原 2 cm）。CPU 与 cuRobo 直线目标均使用此默认值；请求中的 `strategy_params.cartesian_step` 优先。
+- `joint_step_rad: 0.06`：CPU DirectPlanner 的关节加密最大间隔 0.06 rad（原 0.04 rad）。请求或场景的 `planning.linear_sampling` 可覆盖全局设置。
+
+减少路点可以减少逐点 IK 和样条节点，但可能降低直线近似质量或使困难路径规划失败。碰撞采样分辨率、5 mm 直线偏差检查、2 ms 物理执行周期和 60 fps 记录频率不受该设置影响。需要恢复原密度时使用 0.02 m / 0.04 rad。配置在下一次规划时读取，不需要重建前端。
