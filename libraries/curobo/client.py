@@ -14,6 +14,7 @@ import time
 import uuid
 
 from .runtime_control import request_budgets
+from .daemon_transport import connect_daemon
 
 
 PACKAGE = Path(__file__).resolve().parent
@@ -54,10 +55,9 @@ def stop_persistent_daemon(config=None):
     path = cache / 'worker.sock'
     if not path.exists():
         return False
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock = None
     try:
-        sock.settimeout(5.0)
-        sock.connect(str(path))
+        sock = connect_daemon(path, timeout=5.0)
         request_id = uuid.uuid4().hex
         sock.sendall((json.dumps({'op': 'shutdown', 'request_id': request_id}) + '\n').encode('utf-8'))
         while True:
@@ -67,14 +67,15 @@ def stop_persistent_daemon(config=None):
             if PREFIX.encode('ascii') in line and b'"ok":true' in line:
                 break
         return True
-    except (FileNotFoundError, ConnectionRefusedError, OSError):
+    except (FileNotFoundError, ConnectionRefusedError, OSError, ValueError, KeyError):
         try:
             path.unlink()
         except FileNotFoundError:
             pass
         return False
     finally:
-        sock.close()
+        if sock is not None:
+            sock.close()
 
 
 def start_persistent_daemon(config=None):
@@ -159,15 +160,13 @@ class CuroboClient:
                 self.socket = None
         self.cache.mkdir(parents=True, exist_ok=True)
         def connect():
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(2.0)
-            sock.connect(str(self.socket_path))
+            sock = connect_daemon(self.socket_path)
             self._socket_reader = sock.makefile('rb')
             return sock
         try:
             self.socket = connect()
             return
-        except (FileNotFoundError, ConnectionRefusedError, OSError):
+        except (FileNotFoundError, ConnectionRefusedError, OSError, ValueError, KeyError):
             pass
         if not self.persistent_autostart:
             raise FileNotFoundError(f'cuRobo daemon is not running at {self.socket_path}')
@@ -195,7 +194,7 @@ class CuroboClient:
             try:
                 self.socket=connect()
                 return
-            except OSError as exc:
+            except (OSError, ValueError, KeyError) as exc:
                 last_error=exc
                 time.sleep(.05)
         if self._log is not None:
@@ -213,7 +212,10 @@ class CuroboClient:
             if remaining <= 0:
                 raise queue.Empty
             self.socket.settimeout(remaining)
-            line=self._socket_reader.readline()
+            try:
+                line=self._socket_reader.readline()
+            except socket.timeout as exc:
+                raise queue.Empty from exc
             if not line:
                 raise RuntimeError('cuRobo daemon connection closed')
             if not line.startswith(PREFIX.encode('ascii')):

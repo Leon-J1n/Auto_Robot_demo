@@ -1074,7 +1074,8 @@ def _process_payload(payload, engine, request_started):
 
 
 def _serve_daemon():
-    """Serve line-delimited requests over a local Unix domain socket."""
+    """Serve line-delimited requests over the platform's local transport."""
+    from libraries.curobo.daemon_transport import listen_daemon, authenticate_daemon
     if DAEMON_SOCKET is None:
         raise RuntimeError('daemon socket path is missing')
     DAEMON_SOCKET.parent.mkdir(parents=True, exist_ok=True)
@@ -1082,31 +1083,42 @@ def _serve_daemon():
         DAEMON_SOCKET.unlink()
     except FileNotFoundError:
         pass
-    server=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(DAEMON_SOCKET))
-    os.chmod(DAEMON_SOCKET, 0o600)
-    server.listen(8)
+    server, token = listen_daemon(DAEMON_SOCKET)
     engine=None
     try:
         while True:
             conn,_=server.accept()
             with conn:
                 reader=conn.makefile('r', encoding='utf-8')
+                if not authenticate_daemon(conn, reader, token):
+                    reader.close()
+                    continue
                 writer=conn.makefile('w', encoding='utf-8')
-                for line in reader:
-                    payload=json.loads(line)
-                    if engine is None:
-                        engine=Engine()
-                    global PROTOCOL
-                    PROTOCOL=writer
-                    reply,fatal=_process_payload(payload,engine,time.monotonic())
-                    reply['request_id']=payload.get('request_id')
-                    writer.write('@@CUROBO@@'+json.dumps(reply,allow_nan=False,default=str)+'\n')
-                    writer.flush()
-                    if fatal:
-                        return
-                    if payload.get('op')=='shutdown':
-                        return
+                try:
+                    for line in reader:
+                        payload=json.loads(line)
+                        if engine is None:
+                            engine=Engine()
+                        global PROTOCOL
+                        PROTOCOL=writer
+                        reply,fatal=_process_payload(payload,engine,time.monotonic())
+                        reply['request_id']=payload.get('request_id')
+                        writer.write('@@CUROBO@@'+json.dumps(reply,allow_nan=False,default=str)+'\n')
+                        writer.flush()
+                        if fatal:
+                            return
+                        if payload.get('op')=='shutdown':
+                            return
+                except (ConnectionError, OSError):
+                    # A disconnected caller must not take down a healthy daemon.
+                    # Exit the request; subsequent callers get a fresh connection.
+                    pass
+                finally:
+                    for stream in (writer, reader):
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
     finally:
         try:
             server.close()

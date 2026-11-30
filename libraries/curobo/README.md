@@ -59,7 +59,7 @@ tool={'object_id': 3, 'link': '实际工具link',
 
 `demo/run_demo.py` 延迟创建并复用显式选择的 `CuroboPlanner`，读取执行后端当前关节、夹爪、机构和物体状态，规划后调用原 `execute_trajectory()`。直接路径碰撞时也可经 `CollisionFreePlanner` 调用 cuRobo。cuRobo worker 在 GPU 上验收最终参考轨迹，宿主核对实时状态签名，不再重复几何终验或重新拟合轨迹。
 
-GPU worker 支持手动管理的本地 Unix-socket daemon。先执行 `python -m libraries.curobo.daemon start`，再从多个独立的 `python -m demo.run_demo --gpu` 进程运行任务；这些进程会复用同一个 worker。未启动 daemon 时，`run_demo` 自动退回临时 worker，因此行为仍与原来一致，只是每次运行都会冷启动。任务仍向 worker 发送完整运行时场景；可复用时更新已有 planner，机器人模型或规划配置变化时由 worker 重建 planner。结束后执行 `python -m libraries.curobo.daemon stop` 释放 CUDA context 和显存。
+GPU worker 支持手动管理的本地 daemon：POSIX 使用 Unix socket，Windows 使用带随机口令校验的本机 TCP 连接（仅监听 127.0.0.1，端口由系统分配）。Windows 的 `.cache/curobo/worker.sock` 是连接记录文件，不是 Unix socket。先执行 `python -m libraries.curobo.daemon start`，再从多个独立的 `python -m demo.run_demo --gpu` 进程运行任务；这些进程会复用同一个 worker。未启动 daemon 时，`run_demo` 自动退回临时 worker，因此行为仍与原来一致，只是每次运行都会冷启动。任务仍向 worker 发送完整运行时场景；可复用时更新已有 planner，机器人模型或规划配置变化时由 worker 重建 planner。结束后执行 `python -m libraries.curobo.daemon stop` 释放 CUDA context 和显存。
 
 也可以用运行模式命令控制桥接层或其他未携带命令行参数的任务入口：
 
@@ -68,6 +68,8 @@ python -m libraries.curobo.mode gpu     # 写入 GPU 默认模式并自动启动
 python -m libraries.curobo.mode cpu     # 写入 CPU 默认模式并关闭 worker、释放 CUDA context
 python -m libraries.curobo.mode status
 ```
+
+本机 Windows 首次场景初始化曾超过默认 60 s；可在 `.cache/curobo/runtime.json` 中设置 `initialization_timeout: 180`、`request_timeout: 180`，然后重启 daemon。请求内更短的 `constraints.timeout` 仍优先，`planning_time` 求解限制不变。常驻连接超时会报告实际阶段；不要把 daemon 已启动理解为任意场景已完成预热。
 
 模式保存在 `.cache/curobo/mode.json`。`demo.run_demo` 未指定 `--gpu` 或 `--cpu` 时读取该模式；显式传入命令行参数仍只对当前任务生效。
 
