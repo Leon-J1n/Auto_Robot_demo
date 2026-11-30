@@ -5,6 +5,35 @@
 全局速度比例、加速度比例、轨迹采样帧率、碰撞采样分辨率和夹爪开合速度在 `config/global.json` 中配置。
 显式设置优先，否则使用全局默认值；配置格式和覆盖方式见 [全局配置说明](docs/global_config.md)。
 
+## 依赖安装
+
+从仓库根目录执行安装命令。基础环境支持 Python 3.10–3.12；首次安装建议使用独立虚拟环境。固定版本记录了核心依赖，不是完整依赖锁文件。
+
+| 安装入口 | 用途 |
+| --- | --- |
+| `requirements.txt` | 仿真、CPU 碰撞、视觉适配器和 SSIK 基础运行依赖 |
+| `requirements-dev.txt` | 基础依赖与 pytest 测试工具 |
+| `requirements-ik-eaik.txt` | 可选 EAIK 1.2.2 解析 IK；平台可能需要 C++ 源码构建 |
+| `requirements-gpu-cu126.txt` | 可选 CUDA 12.6 / cuRobo 依赖 |
+| `requirements-gpu-cu128.txt` | 可选 CUDA 12.8 / cuRobo 依赖，支持 Blackwell |
+| `requirements-collision-cuacd.txt` | 可选 CuACD PyPI 版，用于 GPU 生成碰撞资产 |
+| `requirements-collision-cuacd-source.txt` | CuACD 的固定源码版本，替代 PyPI 版；本机 RTX 5060 Ti 使用此版本 |
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+# 使用 EAIK 时额外安装；源码构建步骤见 libraries/eaik/README.md
+.\.venv\Scripts\python.exe -m pip install -r requirements-ik-eaik.txt
+.\.venv\Scripts\python.exe -m pip check
+```
+
+仅运行时将 `requirements-dev.txt` 换成 `requirements.txt`。Linux 使用 `.venv/bin/python`。SSIK 的本地源码通过 editable 安装；编译工具链和原生库不是 pip 依赖，SimPlatform/FCL 按 `libraries/simplatform/` 的说明准备。
+
+CUDA 12.6 与 12.8 两个入口只能选一个，不要合并安装。CUDA 12.6 组合已有 Linux / Python 3.12 测试记录；不同显卡、驱动和系统仍需验证。Windows 常驻 cuRobo 使用独立 worker 环境，保留 `libraries/curobo/config/requirements-windows-cu12.txt` 及 `setup_runtime.py`，不要用它覆盖主 `.venv`；详见 `libraries/curobo/README.md`。`requirements-gpu-common.txt` 由 CUDA 入口引用，无需单独安装。
+
+前端与 OLS 为本地第三方服务，基础 requirements 不依赖这两个目录。它们的安装与离线补丁见 [services/README.md](services/README.md)。网关测试使用 Python 3.11 及以上；前端构建依赖 Node.js/pnpm，不能通过 pip 安装。
+
 ## 根目录模块职责
 
 | 目录 | 职责 |

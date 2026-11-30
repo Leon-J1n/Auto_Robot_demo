@@ -1,0 +1,3 @@
+# Optional analytic IK plugin. Install after requirements.txt.
+# May require a source build / C++ toolchain; see libraries/eaik/README.md.
+eaik==1.2.2

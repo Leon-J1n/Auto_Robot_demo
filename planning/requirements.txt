@@ -1,2 +1,3 @@
-# Windows/Python 3.10 wheel; ROBOTSIM's offline API is compatible with this version.
+# Minimal standalone planning dependency; full demo: ../requirements.txt.
+# Install from repository root: python -m pip install -r planning/requirements.txt
 ruckig==0.12.2

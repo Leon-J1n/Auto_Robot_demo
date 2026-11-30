@@ -1,21 +1,30 @@
-# Python 3.11/3.12 on Linux; install from the repository root.
-# GPU planning dependencies are in requirements-gpu-cu126.txt or
-# requirements-gpu-cu128.txt and must be installed into the same venv.
-# EAIK is an optional source-built IK backend; see libraries/eaik/README.md.
-# SSIK is vendored under libraries/ssik and installed in editable mode so the
-# unified solver registry can load its runtime package.
--e libraries/ssik
+# Base runtime. Run pip from the repository root (Python 3.10-3.12).
+# Tested core versions; this is not a complete transitive dependency lockfile.
+
+# Numerical computation and simulation
 numpy==2.2.6
-fast-simplification==0.2.0
+scipy==1.15.3
 mujoco==3.12.0
+ruckig==0.12.2
+
+# URDF, meshes and CPU collision asset generation
 urchin==0.0.31
+trimesh==5.1.1
+fast-simplification==0.2.0
+coacd==1.0.14
+
+# Visual perception and configuration
 Pillow==12.3.0
 openai==3.46.0
-ruckig==0.12.2
-coacd==1.0.14
-trimesh==5.1.1
-scipy==1.15.3
+# Imported directly by the VLM adapter; declare independently of OpenAI's transport.
+httpx>=0.27,<1
+PyYAML==6.0.3
+
+# IKFast build helper and the vendored SSIK solver
 -r libraries/ikfast/requirements.txt
--r services/webeditor/requirements.txt
+-e libraries/ssik
 
-
+# Optional groups: requirements-dev.txt, requirements-ik-eaik.txt,
+# requirements-gpu-cu126.txt OR requirements-gpu-cu128.txt,
+# requirements-collision-cuacd.txt OR requirements-collision-cuacd-source.txt.
+# Third-party service dependencies are installed separately; see services/README.md.

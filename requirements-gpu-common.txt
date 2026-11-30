@@ -1,7 +1,6 @@
-# Runtime imports used by the vendored cuRobo worker. Install together with
-# exactly one CUDA-specific requirements file below.
+# Shared cuRobo worker dependencies (not a standalone install entry).
+# Install base requirements, then exactly one CUDA-specific requirements file.
 yourdfpy==0.0.58
-PyYAML==6.0.3
 networkx==3.4.2
 matplotlib==3.10.9
 numpy-quaternion==2024.0.13

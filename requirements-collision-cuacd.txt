@@ -1,0 +1,5 @@
+# Optional NVIDIA GPU backend for collision asset generation (Python >= 3.10).
+# Install alongside the project's regular requirements.
+# PyPI release; known failure on the local RTX 5060 Ti.
+# For that GPU use requirements-collision-cuacd-source.txt instead.
+cuacd==0.1.0

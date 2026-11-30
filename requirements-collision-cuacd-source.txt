@@ -1,0 +1,4 @@
+# Alternative to requirements-collision-cuacd.txt, not an additional backend.
+# Tested upstream fix for RTX 50-series; build requires CUDA Toolkit, Git and C compiler.
+# Set CUACD_GPU_ARCHS for the target GPU before installing; see collision/README.md.
+cuacd @ git+https://github.com/eliphatfs/cuacd.git@8aa697953cf00d97bd84af61c330dadc42f99383
