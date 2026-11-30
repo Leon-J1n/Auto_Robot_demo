@@ -1,2 +1,0 @@
-AppVersion 1.0.8-8f84f1f
-built from web-frontend-frontend-dev (2).zip

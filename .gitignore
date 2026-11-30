@@ -36,3 +36,7 @@ libraries/simplatform/build_rebuild/
 /.codex-tmp/
 /execution/**/__pycache__/
 /execution/**/*.py[cod]
+
+# Third-party services are installed locally from their upstream repositories.
+/services/object_library_server/
+/services/webeditor/

@@ -1,0 +1,264 @@
+--- a/gateway_auth.py
++++ b/gateway_auth.py
+@@ -4,7 +4,7 @@
+ import asyncio
+ import contextlib
+ from contextvars import ContextVar
+-from datetime import datetime
++from datetime import datetime, timedelta, timezone
+ import hashlib
+ import hmac
+ import ipaddress
+@@ -62,6 +62,33 @@
+             ipaddress.ip_address(entry) for entry in auth_config.get("trusted_machine_ips", []))
+         self.tickets: dict[str, dict] = {}
+         self.active_logins: dict[str, tuple[int, str]] = {}
++        self.local_offline = auth_config.get("local_offline") is True
++        self.offline_token = secrets.token_urlsafe(32) if self.local_offline else None
++
++    def offline_session(self):
++        return {"user": {"user_id": 1, "username": "local-offline", "display_name": "Local offline"},
++                "session": {"expires_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()}}
++
++    def require_local_peer(self, request):
++        try:
++            local = ipaddress.ip_address(request.remote).is_loopback
++        except (ValueError, TypeError):
++            local = False
++        host = urlsplit("//" + request.host).hostname
++        if not local or host not in ("127.0.0.1", "localhost", "::1"):
++            raise AuthError(403, "AUTH_LOCAL_ONLY", "Offline mode requires a loopback connection")
++
++    async def mode(self, request):
++        try:
++            result = {"local_offline": self.local_offline}
++            if self.local_offline:
++                self.require_local_peer(request)
++                session = self.offline_session()
++                result["local_session"] = {"token": self.offline_token, "user": session["user"],
++                                           "expires_at": session["session"]["expires_at"], "local_offline": True}
++            return web.json_response(result, headers={"Cache-Control": "no-store"})
++        except AuthError as error:
++            return self.error(error)
+ 
+     @staticmethod
+     def error(error):
+@@ -69,6 +96,10 @@
+                                  status=error.status, headers={"Cache-Control": "no-store"})
+ 
+     async def verify(self, token):
++        if self.local_offline:
++            if not hmac.compare_digest(token, self.offline_token):
++                raise AuthError(401, "AUTH_REQUIRED", "Refresh to enter the local offline session")
++            return self.offline_session()
+         return await asyncio.to_thread(self.verifier.verify, token)
+ 
+     async def bootstrap(self, request):
+@@ -133,6 +164,8 @@
+             return self.error(error)
+ 
+     async def authenticate(self, request):
++        if self.local_offline:
++            self.require_local_peer(request)
+         # Q173: only the real TCP peer counts; forwarded headers are never trusted.
+         try:
+             peer = ipaddress.ip_address(request.remote)
+--- a/local_gateway.py
++++ b/local_gateway.py
+@@ -770,7 +770,7 @@
+             return await handler(request)
+         protected = (request.path.startswith("/api/") or request.path in MACHINE_PATHS
+                      or request.path.startswith("/tasks/") or request.path in ("/events", "/speech"))
+-        if request.path in ("/api/auth/bootstrap", "/api/auth/login") or not protected:
++        if request.path in ("/api/auth/mode", "/api/auth/bootstrap", "/api/auth/login") or not protected:
+             return await handler(request)
+         try:
+             await self.auth.authenticate(request)
+@@ -3958,6 +3958,7 @@
+     app.middlewares.append(gateway.auth_middleware)
+     app.middlewares.append(gateway.profile_middleware)
+     if gateway.auth_enabled:
++        app.router.add_get("/api/auth/mode", gateway.auth.mode)
+         app.router.add_get("/api/auth/bootstrap", gateway.auth.bootstrap)
+         app.router.add_post("/api/auth/login", gateway.auth.login)
+         app.router.add_get("/api/auth/session", gateway.auth.session)
+--- a/launch_gateway.py
++++ b/launch_gateway.py
+@@ -28,7 +28,11 @@
+     args, gateway_args = parser.parse_known_args(argv)
+     source = Path(args.config)
+     config = json.loads(source.read_text(encoding="utf-8")) if source.exists() else {}
+-    config["library_server_url"] = f"http://{current_ipv4()}:8000"
++    if config.get("auth", {}).get("local_offline") is True:
++        config.setdefault("gateway", {})["host"] = "127.0.0.1"
++        config["library_server_url"] = "http://127.0.0.1:8000"
++    else:
++        config["library_server_url"] = f"http://{current_ipv4()}:8000"
+     print(f"Object library: {config['library_server_url']}", flush=True)
+     # Close before Python opens it again: Windows locks an open NamedTemporaryFile.
+     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix="web-gateway-",
+--- a/config/constant_config.json
++++ b/config/constant_config.json
+@@ -1,6 +1,6 @@
+ {
+   "gateway": {
+-    "host": "0.0.0.0",
++    "host": "127.0.0.1",
+     "port": 8099
+   },
+   "library_server_url": "http://127.0.0.1:8000",
+@@ -32,6 +32,9 @@
+     "xauth_expected_key_id": "",
+     "token_cache_max_seconds": 600,
+     "token_cache_max_entries": 4096,
+-    "trusted_machine_ips": ["127.0.0.1"]
++    "trusted_machine_ips": [
++      "127.0.0.1"
++    ],
++    "local_offline": true
+   }
+ }
+--- a/editor/src/auth.ts
++++ b/editor/src/auth.ts
+@@ -9,6 +9,7 @@
+   token: string;
+   user: AuthUser;
+   expires_at: string;
++  local_offline?: boolean;
+ }
+ 
+ export class AuthenticationRequired extends Error {
+@@ -23,7 +24,7 @@
+       || session.user.user_id < 1 || typeof session.user.username !== "string"
+       || !Number.isFinite(Date.parse(session.expires_at))) return null;
+     return { token: session.token, user: { user_id: session.user.user_id, username: session.user.username,
+-      ...(typeof session.user.display_name === "string" ? { display_name: session.user.display_name } : {}) }, expires_at: session.expires_at };
++      ...(typeof session.user.display_name === "string" ? { display_name: session.user.display_name } : {}) }, expires_at: session.expires_at, ...(session.local_offline === true ? { local_offline: true } : {}) };
+   } catch { return null; }
+ }
+ 
+@@ -65,7 +66,12 @@
+ async function bearerFetch(url: string, init: RequestInit | undefined, gateway: boolean): Promise<Response> {
+   const session = usableSession();
+   const headers = new Headers(init?.headers);
+-  headers.set("Authorization", `Bearer ${session.token}`);
++  if (!gateway && session.local_offline) {
++    const target = new URL(url, location.href);
++    if (!["127.0.0.1", "localhost", "[::1]"].includes(target.hostname)) throw new Error(t("auth.offlineLoopback"));
++    // OLS already permits credential-free reads from configured loopback peers.
++    headers.delete("Authorization");
++  } else headers.set("Authorization", `Bearer ${session.token}`);
+   if (gateway) headers.set("X-WebEditor-Browser-ID", persistentBrowserID(localStorage, () => generateBrowserID(crypto)));
+   const response = await fetch(url, { ...init, headers, cache: "no-cache", redirect: "error" });
+   if (!sameCredentials(session)) throw new AuthenticationRequired();
+--- a/editor/src/bootstrap.ts
++++ b/editor/src/bootstrap.ts
+@@ -49,6 +49,16 @@
+ }
+ 
+ async function start(): Promise<void> {
++  const modeResponse = await fetch("/api/auth/mode", { cache: "no-store" });
++  if (modeResponse.ok) {
++    const mode = await modeResponse.json();
++    if (mode.local_offline === true) {
++      const session = parseSession(JSON.stringify(mode.local_session));
++      if (!session) throw new Error(t("login.invalidSession"));
++      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
++      if (location.pathname === "/login") { location.replace(returnPath()); return; }
++    }
++  }
+   if (location.pathname === "/login") return login();
+   app.innerHTML = `<main class="login-page"><p role="status" data-i18n="login.verifying"></p></main>`;
+   localizeDom(app);
+@@ -58,7 +68,7 @@
+   if (!response.ok) throw new Error(t("login.serviceUnavailable"));
+   const verified: AuthSessionView = await response.json();
+   if (!sameCredentials(previous)) { location.reload(); return; }
+-  const session = parseSession(JSON.stringify({ token: previous?.token, user: verified.user, expires_at: verified.session?.expires_at }));
++  const session = parseSession(JSON.stringify({ token: previous?.token, user: verified.user, expires_at: verified.session?.expires_at, local_offline: previous?.local_offline }));
+   if (!session) return requireLogin();
+   const serialized = JSON.stringify(session);
+   if (localStorage.getItem(AUTH_STORAGE_KEY) !== serialized) localStorage.setItem(AUTH_STORAGE_KEY, serialized);
+--- a/editor/src/auth.test.ts
++++ b/editor/src/auth.test.ts
+@@ -169,3 +169,14 @@
+   expect(second).not.toBe(first);
+   await expect(encryptPassword("password", { ...bootstrap, password_encryption: { ...bootstrap.password_encryption, key_id: "bad" } })).rejects.toThrow("指纹");
+ });
++
++
++it("keeps offline OLS reads credential-free and limited to loopback", async () => {
++  localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ token: "local-token", local_offline: true,
++    user: { user_id: 1, username: "local-offline" }, expires_at: "2099-01-01T00:00:00Z" }));
++  const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => new Response("{}"));
++  vi.stubGlobal("fetch", fetcher);
++  await olsAuthenticatedFetch("http://127.0.0.1:8000")("http://127.0.0.1:8000/list?uid=0");
++  expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).has("Authorization")).toBe(false);
++  await expect(olsAuthenticatedFetch("http://ols.test")("http://ols.test/list")).rejects.toThrow(t("auth.offlineLoopback"));
++});
+--- a/editor/src/locales/core.ts
++++ b/editor/src/locales/core.ts
+@@ -1,11 +1,13 @@
+ export const coreMessages = {
+   "en-US": {
++    "auth.offlineLoopback": "Offline object library must use a loopback address",
+     "assets.group.scene": "Scene",
+     "assets.group.model": "Model",
+     "assets.group.robot": "Robot",
+     "assets.ungrouped": "Uncategorized",
+   },
+   "zh-CN": {
++    "auth.offlineLoopback": "离线物体库必须使用本机回环地址",
+     "assets.group.scene": "场景",
+     "assets.group.model": "模型",
+     "assets.group.robot": "机器人",
+--- /dev/null
++++ b/tests/test_local_offline_auth.py
+@@ -0,0 +1,47 @@
++"""Local offline login stays on loopback and keeps authenticated profile routing."""
++import unittest
++from unittest.mock import Mock, patch
++from aiohttp.test_utils import TestClient, TestServer
++from local_gateway import create_app, GATEWAY_APP_KEY
++from xauth_client import AuthError
++
++
++class LocalOfflineAuthTests(unittest.IsolatedAsyncioTestCase):
++    async def asyncSetUp(self):
++        self.app = create_app({"auth": {"local_offline": True}, "agent_service_url": ""})
++        self.client = TestClient(TestServer(self.app))
++        await self.client.start_server()
++
++    async def asyncTearDown(self):
++        await self.client.close()
++
++    async def test_offline_session_and_socket_ticket_need_no_xauth(self):
++        auth = self.app[GATEWAY_APP_KEY].auth
++        with patch.object(auth.verifier, "verify", side_effect=AssertionError("must stay offline")):
++            response = await self.client.get("/api/auth/mode")
++            self.assertEqual(response.status, 200)
++            mode = await response.json()
++            session = mode["local_session"]
++            self.assertTrue(session["local_offline"])
++            headers = {"Authorization": "Bearer " + session["token"], "X-WebEditor-Browser-ID": "offline-test"}
++            response = await self.client.get("/api/auth/session", headers=headers)
++            self.assertEqual(response.status, 200)
++            self.assertEqual((await response.json())["user"]["user_id"], 1)
++            response = await self.client.post("/api/auth/ticket", headers=headers,
++                                              json={"path": "/events", "browser_id": "offline-test"})
++            self.assertEqual(response.status, 200)
++            self.assertTrue((await response.json())["ticket"])
++            self.assertEqual((await self.client.get("/api/auth/session", headers={
++                "Authorization": "Bearer wrong", "X-WebEditor-Browser-ID": "offline-test"})).status, 401)
++
++    async def test_nonlocal_peer_and_host_are_rejected(self):
++        auth = self.app[GATEWAY_APP_KEY].auth
++        for peer, host in [("192.168.1.2", "localhost"), ("127.0.0.1", "evil.test")]:
++            with self.assertRaises(AuthError):
++                auth.require_local_peer(Mock(remote=peer, host=host))
++
++    async def test_normal_mode_never_issues_a_local_session(self):
++        app = create_app({"agent_service_url": ""})
++        async with TestClient(TestServer(app)) as client:
++            response = await client.get("/api/auth/mode")
++            self.assertEqual(await response.json(), {"local_offline": False})

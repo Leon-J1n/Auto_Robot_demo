@@ -1,6 +1,41 @@
-# ObjectLibraryServer 交互位姿接入
+# 本地测试服务与项目接入
 
-`object_library_server/` 保存用户提供的 ObjectLibraryServer 1.0.4-rel 服务、数据库、模型资源与原有文档。项目通过其原生 HTTP `GET /model?id=<模型ID>&uid=0` 查询元数据；没有用本地 JSON 查询替代服务。接入层仅使用读取接口。
+两个第三方服务仅供本地测试，不纳入本仓库跟踪：
+
+| 服务 | 上游仓库 | 本地目录 |
+| --- | --- | --- |
+| ObjectLibraryServer（OLS） | https://github.com/tianlanqqcom/ObjectLibraryServer | `services/object_library_server/` |
+| Web 前端 | https://github.com/tianlanqqcom/web-frontend | `services/webeditor/` |
+
+本仓库保留 HTTP 接入代码、启动入口、说明及必要的本地补丁。模型、数据库、前端源码和构建产物由上游提供。
+
+## 安装与本地启动
+
+在项目根目录执行（仅在对应目录不存在时克隆）：
+
+```powershell
+git clone https://github.com/tianlanqqcom/ObjectLibraryServer.git services/object_library_server
+git clone https://github.com/tianlanqqcom/web-frontend.git services/webeditor
+```
+
+按上游说明准备依赖与模型资源。上游最新版不保证与当前项目立即兼容；本次验证使用 2026-11-30 提供的 master 压缩包，OLS 标识为 `1.0.8-395d39a`，前端压缩包未提供 commit 标识。
+
+当前本地前端已应用离线补丁，无需重复应用。重新下载与本次相同的前端源码后，可恢复补丁：
+
+```powershell
+git apply --check --ignore-space-change --directory=services/webeditor services/patches/webeditor-local-offline.patch
+git apply --ignore-space-change --directory=services/webeditor services/patches/webeditor-local-offline.patch
+python -m pip install -r services/webeditor/requirements.txt
+pnpm --dir services/webeditor install --frozen-lockfile
+pnpm --dir services/webeditor build
+python -m services.run_object_library --port 8000
+```
+
+另开终端运行 `python services/webeditor/local_gateway.py --keep-state`，访问 http://127.0.0.1:8099 。补丁只允许本机离线会话，OLS 读取依赖可信回环地址；上传、删除仍需要上游认证。恢复正常认证时将 `auth.local_offline` 设为 `false`，配置 XAuth 后重启。上游有变化时先检查补丁，不要强行覆盖。
+
+## ObjectLibraryServer 交互位姿接入
+
+项目通过原生 HTTP `GET /model?id=<模型ID>&uid=0` 查询元数据，接入层仅使用读取接口。
 
 ## 运行
 
@@ -122,3 +157,9 @@ $env:SIM_PLATFORM_LIBRARY = "libraries\simplatform\bin\sim_platform_c.dll"
 
 
 
+
+## 本机离线认证模式
+
+`webeditor/config/constant_config.json` 的 `auth.local_offline: true` 用于本机离线测试。浏览器自动进入本地用户会话，不连接 XAuth；网关只接受回环来源及 localhost/127.0.0.1 Host，OLS 使用 `http://127.0.0.1:8000` 的可信本机只读接口。运行 `launch_gateway.py` 会保持这组本机地址。打开 `http://127.0.0.1:8099` 即可。
+
+需要恢复正常认证时，将 `auth.local_offline` 改为 `false`，配置 XAuth 后重启网关。离线模式不豁免 OLS 的上传、删除等写入接口。
