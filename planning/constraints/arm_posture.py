@@ -66,18 +66,7 @@ class ArmPosturePreference:
         self.data.qpos[self.runtime.qpos_indices] = joints
         mujoco.mj_kinematics(self.model, self.data)
         shoulder, elbow, wrist = self.data.xanchor[list(self.joints[1:4])]
-        reference = max(float(shoulder[2]), self.table_height if self.table_height is not None else -np.inf)
-        # Exclude the wrist/hand: they must descend to the task target. Sample
-        # both long links so a high elbow cannot hide a low forearm.
-        upper = [shoulder + t * (elbow - shoulder) for t in (.25, .5, .75, 1.)]
-        forearm = [elbow + t * (wrist - elbow) for t in (0., .25, .5, .75)]
-        heights = np.asarray(upper + forearm)[:, 2] - self.config['arm_radius_m']
-        elbow_deficit = max(0., reference + self.config['elbow_height_above_reference_m'] - elbow[2])
-        arm_deficit = float(np.mean(np.maximum(0., reference + self.config['arm_height_above_reference_m'] - heights)))
-        result = {'enabled': True, 'penalty_rad': float(self.config['weight_rad_per_m'] *
-                    (.6 * elbow_deficit + .4 * arm_deficit)),
-                  'elbow_height_m': float(elbow[2]), 'sampled_arm_lowest_z_m': float(heights.min()),
-                  'reference_height_m': reference, 'table_height_m': self.table_height}
+        result = arm_height_metrics(shoulder, elbow, wrist, self.config, self.table_height)
         self.cache[key] = result
         if len(self.cache) > 4096:
             self.cache.popitem(last=False)
@@ -88,16 +77,61 @@ class ArmPosturePreference:
 
     def path_penalty(self, path):
         """Average by joint arc length, independent of input waypoint density."""
-        points = np.asarray(path, dtype=float)
-        lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
-        total = float(lengths.sum())
-        if total < 1e-12:
-            return self.penalty(points[0])
-        distances = np.r_[0., np.cumsum(lengths)]
-        samples = np.linspace(0., total, 13)
-        joints = np.column_stack([np.interp(samples, distances, points[:, j]) for j in range(points.shape[1])])
-        penalties = np.asarray([self.penalty(q) for q in joints])
-        return float(np.mean((penalties[:-1] + penalties[1:]) * .5))
+        return average_path_penalty(path, self.penalty)
+
+    def joint_chain(self):
+        joints = list(self.joints[:4])
+        if any(self.model.jnt_type[j] != mujoco.mjtJoint.mjJNT_HINGE for j in joints[:3]):
+            return None
+        data = self.runtime.data
+        return {
+            'anchors': data.xanchor[joints].tolist(),
+            'axes': data.xaxis[joints[:3]].tolist(),
+            'reference': data.qpos[self.runtime.qpos_indices].tolist(),
+            'config': self.config,
+            'table_height': self.table_height,
+        }
+
+
+def joint_chain_penalty(chain, joints):
+    """Evaluate the serial hinge chain at a candidate relative to the snapshot."""
+    from scipy.spatial.transform import Rotation
+
+    anchors = np.array(chain['anchors'], dtype=float)
+    axes = np.array(chain['axes'], dtype=float)
+    for i, delta in enumerate(np.asarray(joints)[:3] - np.asarray(chain['reference'])[:3]):
+        rotation = Rotation.from_rotvec(delta * axes[i])
+        anchors[i+1:] = anchors[i] + rotation.apply(anchors[i+1:] - anchors[i])
+        axes[i+1:] = rotation.apply(axes[i+1:])
+    return arm_height_metrics(*anchors[1:], chain['config'], chain['table_height'])['penalty_rad']
+
+
+def arm_height_metrics(shoulder, elbow, wrist, config, table_height):
+    reference = max(float(shoulder[2]), table_height if table_height is not None else -np.inf)
+    # Exclude the wrist/hand: they must descend to the task target. Sample
+    # both long links so a high elbow cannot hide a low forearm.
+    upper = [shoulder + t * (elbow - shoulder) for t in (.25, .5, .75, 1.)]
+    forearm = [elbow + t * (wrist - elbow) for t in (0., .25, .5, .75)]
+    heights = np.asarray(upper + forearm)[:, 2] - config['arm_radius_m']
+    elbow_deficit = max(0., reference + config['elbow_height_above_reference_m'] - elbow[2])
+    arm_deficit = float(np.mean(np.maximum(0., reference + config['arm_height_above_reference_m'] - heights)))
+    return {'enabled': True, 'penalty_rad': float(config['weight_rad_per_m'] *
+                (.6 * elbow_deficit + .4 * arm_deficit)),
+              'elbow_height_m': float(elbow[2]), 'sampled_arm_lowest_z_m': float(heights.min()),
+              'reference_height_m': reference, 'table_height_m': table_height}
+
+
+def average_path_penalty(path, penalty):
+    points = np.asarray(path, dtype=float)
+    lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    total = float(lengths.sum())
+    if total < 1e-12:
+        return penalty(points[0])
+    distances = np.r_[0., np.cumsum(lengths)]
+    samples = np.linspace(0., total, 13)
+    joints = np.column_stack([np.interp(samples, distances, points[:, j]) for j in range(points.shape[1])])
+    penalties = np.asarray([penalty(q) for q in joints])
+    return float(np.mean((penalties[:-1] + penalties[1:]) * .5))
 
 
 def preference_for(kinematics):
@@ -133,3 +167,12 @@ def joint_motion_balance_penalty(joint_travel, limits, *, weight_rad=1.0):
     penalty = (float(weight_rad) * float(np.dot(normalized, normalized)) / total
                if total > 1e-12 else 0.)
     return penalty, normalized
+
+
+
+def joint_path_score(travel, limits, posture_penalty):
+    total = float(np.sum(travel))
+    balance_penalty, normalized = joint_motion_balance_penalty(travel, limits)
+    base_cost = total + posture_penalty
+    return (base_cost + balance_penalty, total, float(np.max(travel)),
+            posture_penalty, balance_penalty, base_cost), normalized

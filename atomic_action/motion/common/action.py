@@ -18,7 +18,7 @@ from collision import SimPlatformFCLCollisionChecker
 from kinematics import IKError, KinematicsService
 from planning.trajectory.prepared import PreparedTrajectory, planning_state_signature
 from planning.constraints.arm_posture import (ArmPosturePreference, configuration_cost,
-                                  joint_motion_balance_penalty, preference_for)
+                                  joint_path_score, preference_for)
 from planning import CollisionFreePlanner, CollisionPlanningError, DirectPlanner, PlanningError
 from atomic_action.motion.common.selector import StrategySelectionError, StrategySelector
 from atomic_action.motion.common.strategies import CircularMove, JointMove, LinearMove
@@ -294,12 +294,8 @@ class _MoveExecutor:
                 first_solution_at = time.perf_counter()
             travel = np.sum(np.abs(np.diff(np.asarray(trajectory["waypoints"]), axis=0)), axis=0)
             penalty = posture.path_penalty(trajectory['waypoints']) if posture is not None else 0.
-            base_cost = float(np.sum(travel)) + penalty
-            balance_penalty, normalized_travel = joint_motion_balance_penalty(
-                travel, getattr(kinematics, 'limits', None))
-            score = (base_cost + balance_penalty, float(np.sum(travel)),
-                     float(np.max(travel)), penalty, balance_penalty, base_cost)
-            best_base_cost = min(best_base_cost, base_cost)
+            score, normalized_travel = joint_path_score(travel, getattr(kinematics, 'limits', None), penalty)
+            best_base_cost = min(best_base_cost, score[-1])
             if best is None or score < best[0]:
                 candidate_selection = dict(candidate_selection)
                 candidate_selection['joint_travel_by_joint_rad'] = travel.tolist()

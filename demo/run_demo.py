@@ -744,6 +744,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             robot_object_id=resources.robot_object.get('object_id_in_scene'),
             collision_checker=checker,
             client=curobo_client,
+            kinematics=kin,
             fixed_simulation_scene=robotwin_fixed_scene,
         )
         if robotwin_fixed_scene:

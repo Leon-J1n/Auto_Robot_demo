@@ -71,6 +71,10 @@ class Engine:
         self.fixed_scene_signature=None
         self.defaults=json.loads((PACKAGE/'config/defaults.json').read_text('utf-8'))
         self.defaults.update(CONFIG.get('conversion',{}))
+        self.ik_early_score = float(self.defaults['ik_early_accept_score'])
+        self.ik_early_travel = np.deg2rad(float(self.defaults['ik_early_accept_max_joint_travel_deg']))
+        if not all(np.isfinite(v) and v >= 0 for v in (self.ik_early_score, self.ik_early_travel)):
+            raise ValueError('IK early acceptance thresholds must be finite and nonnegative')
         self.gpu_loaded=False
         self.progress=progress
         self.stage='initialization'
@@ -525,7 +529,7 @@ class Engine:
     def plan_joint_waypoints(self,converted,request,waypoints):
         from libraries.curobo.linear import timed_joint_line
         from planning.constraints.collision_sampling import collision_sampling_settings
-        constraints=request['constraints']
+        constraints=request.get('constraints', {})
         resolution,_=collision_sampling_settings(request)
         try:
             samples,stamps,velocities,accelerations,jerks=timed_joint_line(
@@ -587,6 +591,8 @@ class Engine:
         seed_count=min(32,self.planner.ik_solver.config.num_seeds)
         joint_limits=self.planner.kinematics.config.kinematics_config.joint_limits
         joint_bounds=joint_limits.position
+        bounds = joint_bounds.detach().cpu().numpy().T
+        periods = self.joint_periods(converted)
         def tool_goal(position,quaternion):
             return GoalToolPose(tool_frames=self.planner.tool_frames,
                 position=torch.as_tensor(position,device='cuda',dtype=torch.float32).view(1,1,1,1,3),
@@ -613,12 +619,16 @@ class Engine:
                                                joint_names=self.planner.joint_names)
             seed_configs=torch.clamp(previous.position.unsqueeze(1)+offsets.unsqueeze(0),
                                      min=joint_bounds[0],max=joint_bounds[1])
-            solved=solver.solve_pose(goal,current_state=previous,
-                                                     seed_config=seed_configs,return_seeds=seed_count)
-            ik_time+=float(solved.solve_time)
-            solutions=solved.solution[:batch_size].detach().cpu().numpy()
-            success=solved.success[:batch_size].detach().cpu().numpy()
-            return [row[mask] for row,mask in zip(solutions,success)]
+            stages = self.ik_candidate_stages(solver, goal, previous, seed_configs)
+            for _ in range(2):
+                started = time.perf_counter()
+                positions, valid = next(stages)
+                solutions = positions[:batch_size].detach().cpu().numpy()
+                successes = valid[:batch_size].detach().cpu().numpy()
+                rows = [self.distinct_ik_solutions(row[mask], seed, bounds, periods)
+                        for row, mask, seed in zip(solutions, successes, seeds)]
+                ik_time += time.perf_counter() - started
+                yield rows
 
         constraints=request['constraints']
         limit_arrays=self.joint_line_limits(converted,request)
@@ -670,13 +680,66 @@ class Engine:
             waypoints=[tool_goal(position,quaternion)
                        for position,quaternion in zip(targets[0][1:],targets[1][1:])]
             max_ik_calls=128 if backtrack_budget is None else min(128,len(waypoints)+backtrack_budget)
-            return search_ik_branches(initial,len(waypoints),
-                lambda waypoint,seed:solve_goals([waypoints[waypoint]],seed[None])[0],
-                lambda joints:validate_path(targets,joints),
-                max_joint_step=max_joint_step,max_ik_calls=max_ik_calls,
-                deadline=deadline,diagnostics=branch_diagnostics,
-                solve_batch=lambda waypoint,seeds:solve_goals([waypoints[waypoint]]*len(seeds),seeds),
-                batch_size=branch_batch_size)
+            pending = {}
+            best = None
+            branch_diagnostics['waypoint_refinement_batches'] = 0
+            for refine in (False, True):
+                def solve(waypoint, seeds):
+                    key = (waypoint, seeds.tobytes())
+                    if key in pending:
+                        stages, rows = pending.pop(key)
+                        if stages is None:
+                            return rows
+                    else:
+                        stages = solve_goals([waypoints[waypoint]] * len(seeds), seeds)
+                        rows = next(stages)
+                    if not refine and any(
+                        self.np.all(self.np.abs(row - seed) <= max_joint_step, axis=1).any()
+                        for row, seed in zip(rows, seeds)
+                    ):
+                        pending[key] = stages, None
+                        return rows
+                    # Recover a blocked waypoint locally before paying to refine
+                    # earlier waypoints that already form a continuous prefix.
+                    rows = next(stages)
+                    branch_diagnostics['waypoint_refinement_batches'] += 1
+                    if not refine:
+                        pending[key] = None, rows
+                    return rows
+
+                def validate(joints):
+                    nonlocal best
+                    path = validate_path(targets, joints)
+                    score = self.ik_path_score(joints, bounds, request)
+                    if best is None or score < best[0]:
+                        best = score, path
+                    if not refine and not self.ik_quality_met(score, joints, periods):
+                        raise LinearCandidateRejected('Initial path exceeds the IK early acceptance thresholds')
+                    if not refine:
+                        best = score, path
+                    return path
+
+                # Keep the initial probe bounded so refinement still has time to
+                # explore alternative branches under the same request deadline.
+                call_budget = max_ik_calls if refine else min(len(waypoints), max_ik_calls)
+                try:
+                    search_ik_branches(initial, len(waypoints),
+                        lambda waypoint, seed: solve(waypoint, seed[None])[0], validate,
+                        max_joint_step=max_joint_step, max_ik_calls=call_budget,
+                        deadline=deadline, diagnostics=branch_diagnostics,
+                        solve_batch=solve, batch_size=branch_batch_size)
+                except LinearBranchNotFound:
+                    if not refine:
+                        continue
+                    if best is None:
+                        raise
+                except TimeoutError:
+                    if best is None:
+                        raise
+                branch_diagnostics.update(
+                    ik_refinement_attempted=bool(branch_diagnostics['waypoint_refinement_batches']),
+                    joint_path_cost=best[0][0])
+                return best[1]
 
         if not offsets_world:
             branch_diagnostics={}
@@ -686,9 +749,17 @@ class Engine:
         def solve_endpoints(indices):
             goals=[tool_goal(candidates[index][2],candidates[index][3].as_quat()[[3,0,1,2]])
                    for index in indices]
-            return solve_goals(goals,self.np.repeat(initial[None],len(goals),axis=0))
+            stages = solve_goals(goals, self.np.repeat(initial[None], len(goals), axis=0))
+            rows = next(stages)
+            refined = False
+            for row in range(len(goals)):
+                if not len(rows[row]) and not refined:
+                    rows = next(stages)
+                    batch_diagnostics['endpoint_refinement_batches'] += 1
+                    refined = True
+                yield rows[row]
 
-        batch_diagnostics={'candidate_count':len(candidate_requests)}
+        batch_diagnostics={'candidate_count':len(candidate_requests), 'endpoint_refinement_batches': 0}
         selected=search_linear_targets(list(candidates),solve_endpoints,plan_target,
             deadline=deadline,batch_size=branch_batch_size,diagnostics=batch_diagnostics)
         if selected is None:
@@ -699,21 +770,113 @@ class Engine:
         return dict(result,solve_time=ik_time,target_batch=batch_diagnostics,
                     branch_search=batch_diagnostics['waypoint_searches'][-1])
 
+    def ik_candidate_stages(self, solver, goal, current_state, seed_config=None):
+        """Yield checked seeds first, then optimize those same seeds only when requested."""
+        count = solver.config.num_seeds
+        if not solver.config.use_lm_seed:
+            empty = current_state.position[:, None, :][:, :0]
+            yield empty, empty.new_empty(empty.shape[:2], dtype=self.torch.bool)
+            result = solver.solve_pose(goal, current_state=current_state, seed_config=seed_config, return_seeds=count)
+            yield result.solution, result.success
+            return
+
+        current_state = solver._fill_current_state_dt(current_state)
+        seed_solver = solver.seed_ik_solver
+        solve = seed_solver.solve_single if goal.batch_size == 1 else seed_solver.solve_batch
+        raw = solve(goal, current_state=current_state, seed_config=seed_config, return_seeds=count)
+        seeds = raw.js_solution.position.reshape(goal.batch_size, count, -1).clone()
+        # Evaluate the seeds with the same pose tolerances, limits and collision
+        # metrics as the final solve. LM convergence alone does not check these.
+        checked = solver.solve_pose(goal, current_state=current_state, seed_config=seeds,
+                                    return_seeds=count, run_optimizer=False)
+        seed_positions = checked.solution.clone()
+        seed_success = checked.success.clone()
+        del raw, checked
+        yield seed_positions, seed_success
+        # The worker handles one request at a time. Feed these exact seeds to
+        # L-BFGS without drawing a second LM batch, then restore the shared solver.
+        exit_early = solver.config.exit_early
+        solver.config.exit_early = False
+        solver.config.use_lm_seed = False
+        try:
+            refined = solver.solve_pose(goal, current_state=current_state, seed_config=seeds,
+                                        return_seeds=count)
+        finally:
+            solver.config.use_lm_seed = True
+            solver.config.exit_early = exit_early
+        yield (self.torch.cat((refined.solution, seed_positions), dim=1),
+                self.torch.cat((refined.success, seed_success), dim=1))
+
+    def ik_path_score(self, points, limits, request):
+        from planning.constraints.arm_posture import average_path_penalty, joint_chain_penalty, joint_path_score
+        travel = self.np.abs(self.np.diff(points, axis=0)).sum(axis=0)
+        chain = request.get('_arm_posture_chain')
+        penalty = average_path_penalty(points, lambda q: joint_chain_penalty(chain, q)) if chain else 0.
+        return joint_path_score(travel, limits, penalty)[0]
+
+    def ik_quality_met(self, score, points, periods):
+        travel = self.np.abs(self.np.diff(points[:, periods > 0], axis=0)).sum(axis=0)
+        return score[0] <= self.ik_early_score and (travel <= self.ik_early_travel).all()
+
+    def joint_periods(self, converted):
+        from xml.etree import ElementTree
+        joints = ElementTree.parse(converted['urdf']).getroot().findall('joint')
+        angular = {j.get('name') for j in joints if j.get('type') in ('revolute', 'continuous')}
+        return self.np.array([2 * self.np.pi if name in angular else 0. for name in self.planner.joint_names])
+
+    def distinct_ik_solutions(self, solutions, reference, limits, periods):
+        """Choose the nearest legal representation and merge duplicate IK branches."""
+        np = self.np
+        solutions = solutions[np.isfinite(solutions).all(axis=1)].astype(float)
+        angular = periods > 0
+        q = solutions[:, angular]
+        turns = np.rint((reference[angular] - q) / periods[angular])
+        low = np.ceil((limits[angular, 0] - q) / periods[angular])
+        high = np.floor((limits[angular, 1] - q) / periods[angular])
+        solutions[:, angular] = q + np.clip(turns, low, high) * periods[angular]
+        solutions = solutions[((solutions >= limits[:, 0]) & (solutions <= limits[:, 1])).all(axis=1)]
+        distinct = []
+        for candidate in solutions:
+            if not distinct or not (np.abs(distinct - candidate).max(axis=1) <= 1e-3).any():
+                distinct.append(candidate)
+        return np.asarray(distinct).reshape(-1, len(reference))
+
+    def validated_graph_path(self, converted, request, current_state, endpoints):
+        start, goal = self.torch.as_tensor(endpoints, device=current_state.position.device,
+                                           dtype=current_state.position.dtype)
+        graph = self.planner.graph_planner.find_path(start[None], goal[None], interpolate_waypoints=False)
+        if not bool(graph.success[0]):
+            return None
+        nodes = graph.plan_waypoints[0].detach().cpu().numpy()
+        if len(nodes) < 2 or not self.np.allclose(nodes[[0, -1]], endpoints, rtol=0., atol=1e-5):
+            return None
+        path = self.plan_joint_waypoints(converted, request, nodes)
+        if path is not None:
+            path['graph_path'] = True
+        return path
+
     def plan_pose_candidates(self,converted,request,current_state):
         from curobo.types import GoalToolPose, JointState
         from libraries.curobo.conversion.scene import goal_in_base, official_pose
 
-        targets=[request['target'],*request['strategy_params']['pose_target_candidates_world']]
+        alternatives = request.get('strategy_params', {}).get('pose_target_candidates_world', [])
+        targets = [request['target'], *alternatives]
         poses=[official_pose(goal_in_base(target,converted['base_world'],converted['current_tool_pose']))
                for target in targets]
         torch=self.torch
-        size=self.LINEAR_IK_BATCH_SIZE
+        size = self.LINEAR_IK_BATCH_SIZE if alternatives else 1
         start=time.perf_counter()
-        deadline=start+request['planning']['planning_time']
+        deadline=start+request.get('planning', {}).get('planning_time', 10.)
         seed_state=JointState.from_position(current_state.position.repeat(size,1),
                                            joint_names=self.planner.joint_names)
-        solver=self.linear_ik_solver(size)
+        solver = self.linear_ik_solver(size) if alternatives else self.planner.ik_solver
+        np = self.np
+        reference = current_state.position[0].detach().cpu().numpy()
+        limits = self.planner.kinematics.config.kinematics_config.joint_limits.position
+        limits = limits.detach().cpu().numpy().T
+        periods = self.joint_periods(converted)
         batches=0
+        refinement_batches = 0
         for first in range(0,len(poses),size):
             if time.perf_counter()>=deadline:
                 raise TimeoutError('cuRobo pose candidate planning exceeded its budget')
@@ -722,16 +885,74 @@ class Engine:
             goal=GoalToolPose(tool_frames=self.planner.tool_frames,
                               position=pose[:,:3].reshape(size,1,1,1,3).contiguous(),
                               quaternion=pose[:,3:].reshape(size,1,1,1,4).contiguous())
-            solved=solver.solve_pose(goal,current_state=seed_state,return_seeds=1)
-            batches+=1
+            stages = self.ik_candidate_stages(solver, goal, seed_state)
+            def read_batch():
+                positions, valid = next(stages)
+                return positions[:len(group)].detach().cpu().numpy(), valid[:len(group)].detach().cpu().numpy()
+
+            solutions, successes = read_batch()
+            refined = False
+            batches += 1
             for row in range(len(group)):
-                if not bool(solved.success[row,0]):
-                    continue
-                state=JointState.from_position(solved.solution[row,:1],joint_names=self.planner.joint_names)
-                direct=self.plan_joint_direct(converted,request,current_state,state)
-                if direct is not None:
-                    return direct, {'selected_index':first+row,'candidate_count':len(targets),'ik_batches':batches,
-                                    'used_trajopt':False}
+                def rank_candidates():
+                    candidates = self.distinct_ik_solutions(solutions[row][successes[row]], reference, limits, periods)
+                    endpoints = [np.stack((reference, candidate)) for candidate in candidates]
+                    return sorted(((self.ik_path_score(points, limits, request), points) for points in endpoints),
+                                  key=lambda item: item[0])
+
+                ranked = rank_candidates()
+                if not refined:
+                    for attempt, (score, endpoints) in enumerate(ranked, 1):
+                        if not self.ik_quality_met(score, endpoints, periods):
+                            continue
+                        if time.perf_counter() >= deadline:
+                            raise TimeoutError('cuRobo pose candidate planning exceeded its budget')
+                        direct = self.plan_joint_waypoints(converted, request, endpoints)
+                        if direct is not None:
+                            return direct, {'selected_index': first + row, 'candidate_count': len(targets),
+                                            'ik_batches': batches, 'ik_solutions': len(ranked),
+                                            'ik_paths_checked': attempt, 'joint_path_cost': score[0],
+                                            'ik_refinement_attempted': bool(refinement_batches), 'used_trajopt': False}
+                    if time.perf_counter() >= deadline:
+                        raise TimeoutError('cuRobo pose candidate planning exceeded its budget')
+                    solutions, successes = read_batch()
+                    refinement_batches += 1
+                    refined = True
+                    ranked = rank_candidates()
+
+                best = None
+                blocked = []
+                for attempt, (score, endpoints) in enumerate(ranked, 1):
+                    if time.perf_counter() >= deadline:
+                        raise TimeoutError('cuRobo pose candidate planning exceeded its budget')
+                    direct = self.plan_joint_waypoints(converted, request, endpoints)
+                    if direct is not None:
+                        diagnostics = {'selected_index': first + row, 'candidate_count': len(targets),
+                                       'ik_batches': batches, 'ik_solutions': len(ranked),
+                                       'ik_paths_checked': attempt, 'joint_path_cost': score[0],
+                                       'ik_refinement_attempted': True, 'used_trajopt': False}
+                        if alternatives:
+                            return direct, diagnostics
+                        best = (score, direct)
+                        break
+                    blocked.append(endpoints)
+                if not alternatives:
+                    # A blocked short branch may still beat the best direct path.
+                    # Test detours to those retained IK endpoints and rank actual travel.
+                    for endpoints in blocked:
+                        if time.perf_counter() >= deadline:
+                            break
+                        if best and np.abs(endpoints[1] - reference).sum() > best[0][0]:
+                            continue
+                        path = self.validated_graph_path(converted, request, current_state, endpoints)
+                        if path is not None:
+                            score = self.ik_path_score(path['positions'], limits, request)
+                            if best is None or score < best[0]:
+                                best = (score, path)
+                    if best:
+                        return best[1], {'ik_solutions': len(ranked), 'joint_path_cost': best[0][0],
+                                         'ik_refinement_attempted': True, 'used_trajopt': False}
+                    return None, None
 
         strategy={key:value for key,value in request['strategy_params'].items() if key!='pose_target_candidates_world'}
         for index,target in enumerate(targets):
@@ -820,7 +1041,13 @@ class Engine:
             target=GoalToolPose(tool_frames=self.planner.tool_frames,
                 position=torch.tensor([[[[transformed[:3]]]]],device='cuda',dtype=torch.float32),
                 quaternion=torch.tensor([[[[transformed[3:]]]]],device='cuda',dtype=torch.float32))
-            call=lambda:self.planner.plan_pose(target,q,max_attempts=request.get('planning',{}).get('max_attempts',5))
+            def call():
+                planned, diagnostics = self.plan_pose_candidates(converted, request, q)
+                if planned is not None:
+                    return dict(planned, pose_ik_selection=diagnostics)
+                if time.perf_counter() - start >= request.get('planning', {}).get('planning_time', 10.):
+                    raise TimeoutError('cuRobo pose planning exhausted its budget')
+                return self.planner.plan_pose(target,q,max_attempts=request.get('planning',{}).get('max_attempts',5))
         else:
             raise ValueError('cuRobo target must resolve to pose or joint')
         if pose_batch is None:
@@ -829,7 +1056,7 @@ class Engine:
             planned=call()
         torch.cuda.synchronize()
         elapsed=time.perf_counter()-start
-        timed_joint=(target_type=='joint' or pose_batch is not None) and isinstance(planned,dict)
+        timed_joint=not linear and isinstance(planned,dict)
         joint_direct=timed_joint and not planned.get('graph_path')
         if linear or timed_joint:
             indices=[planned['joint_names'].index(n) for n in converted['active_names']]
@@ -842,7 +1069,7 @@ class Engine:
             result=planned
             if result is None or not bool(result.success.any()):
                 raise CuroboNoPath('Official cuRobo did not find a feasible trajectory for this current scene/start/goal')
-            selected=self.select_pose_seed(result,converted)
+            selected=self.select_pose_seed(result,converted,resolution)
             if selected is not None:
                 # The solver remains cuRobo; only the final feasible seed is
                 # selected with the host project's motion-balance preference.
@@ -855,7 +1082,8 @@ class Engine:
                          'solve_time':float(result.solve_time),
                          'seed_selection':selected}
                 timed_joint=True
-                joint_direct=True
+                joint_direct=False
+                joint_validation_samples = selected['validation_samples']
                 indices=[converted['joint_names'].index(n) for n in converted['active_names']]
                 positions=selected['positions']
                 stamps=planned['timestamps']
@@ -898,19 +1126,21 @@ class Engine:
             'timestamps':stamps.tolist(),'duration':float(stamps[-1]),'planning_time':elapsed,
             'diagnostics':{'backend':'curobo','curobo':self.report,'time_dilation':float(dilation),
                            'solve_time':solve_time,'total_time':elapsed if linear or timed_joint else float(result.total_time)}}
+        if isinstance(planned, dict) and 'pose_ik_selection' in planned:
+            trajectory['diagnostics']['pose_ik_selection'] = planned['pose_ik_selection']
         if joint_direct:
             trajectory['diagnostics']['joint_direct_validation_samples']=len(planned['positions'])
             if pose_batch is not None:
                 trajectory['diagnostics']['pose_target_batch']=pose_batch
-            if isinstance(planned,dict) and planned.get('seed_selection') is not None:
-                selection=planned['seed_selection']
-                trajectory['diagnostics']['curobo_seed_selection']={
-                    'selected_index':int(selection['seed_index']),
-                    'candidate_count':int(selection['seed_count']),
-                    'score':[float(value) for value in selection['score'][:3]],
-                }
-        elif timed_joint:
+        elif timed_joint and planned.get('graph_path'):
             trajectory['diagnostics']['joint_graph_validation_samples']=len(planned['positions'])
+        elif timed_joint and planned.get('seed_selection') is not None:
+            selection=planned['seed_selection']
+            trajectory['diagnostics']['curobo_seed_selection']={
+                'selected_index':int(selection['seed_index']),
+                'candidate_count':int(selection['seed_count']),
+                'score':[float(value) for value in selection['score'][:3]],
+            }
         if linear_validation is not None:
             trajectory['diagnostics']['linear_path_validation']=linear_validation
             if 'branch_search' in planned:
@@ -959,7 +1189,7 @@ class Engine:
             checked+=len(batch)
         return checked
 
-    def select_pose_seed(self, result, converted):
+    def select_pose_seed(self, result, converted, resolution):
         """Select a feasible cuRobo seed using the host's motion preference.
 
         cuRobo still generates and optimizes every candidate.  This only
@@ -981,11 +1211,16 @@ class Engine:
             limits.append(limit if limit is not None else (-self.np.pi,self.np.pi))
         widths=self.np.asarray(limits,dtype=float)[:,1]-self.np.asarray(limits,dtype=float)[:,0]
         widths=self.np.where((widths>1e-9)&self.np.isfinite(widths),widths,2*self.np.pi)
+        lengths = result.interpolated_last_tstep
+        def path_for(seed_index):
+            end = int(lengths.reshape(-1)[seed_index]) if lengths is not None else None
+            return positions[0, seed_index, :end or None][:, indices]
+
         scores=[]
         for seed_index,ok in enumerate(feasible):
             if not ok:
                 continue
-            path=positions[0,seed_index,:,indices]
+            path=path_for(seed_index)
             travel=self.np.sum(self.np.abs(self.np.diff(path,axis=0)),axis=0)
             normalized=travel/(widths*.25)
             total=float(normalized.sum())
@@ -996,16 +1231,24 @@ class Engine:
             scores.append((score,seed_index))
         if not scores:
             return None
-        _,selected=min(scores,key=lambda item:item[0])
-        def field(name):
-            value=getattr(trajectory,name,None)
-            return None if value is None else value.detach().cpu().numpy()[0,selected]
-        dt=getattr(trajectory,'dt',None)
-        dt_value=float(dt.detach().cpu().numpy()[0,selected]) if dt is not None else .025
-        path=positions[0,selected,:,indices]
-        return {'positions':path,'velocities':field('velocity'),'accelerations':field('acceleration'),
-                'jerks':field('jerk'),'dt':dt_value,'seed_index':selected,
-                'seed_count':len(feasible),'score':scores[[item[1] for item in scores].index(selected)][0]}
+        for score, selected in sorted(scores):
+            path = path_for(selected)
+            try:
+                checked = self.validate_gpu_path(path, converted['active_names'], resolution)
+            except GpuPathRejected:
+                continue
+            def field(name):
+                value = getattr(trajectory, name, None)
+                if value is None:
+                    return None
+                return value.detach().cpu().numpy()[0, selected, :len(path)][:, indices]
+            dt = getattr(trajectory, 'dt', None)
+            dt_value = float(dt.reshape(-1)[selected if dt.numel() > 1 else 0]) if dt is not None else .025
+            return {'positions': path, 'velocities': field('velocity'), 'accelerations': field('acceleration'),
+                    'jerks': field('jerk'), 'dt': dt_value, 'seed_index': selected, 'seed_count': len(feasible),
+                    'score': score, 'validation_samples': checked}
+        raise GpuPathRejected('No optimized trajectory seed passed final GPU path validation')
+
 
 
 def _process_payload(payload, engine, request_started):

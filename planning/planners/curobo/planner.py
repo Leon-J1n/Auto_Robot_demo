@@ -135,6 +135,12 @@ class CuroboPlanner:
                 if not target:
                     raise ValueError(f'Unknown named robot state: {name}')
                 normalized['target']=deepcopy(target)
+            if normalized['target']['type'] == 'pose' and path_type != 'linear' and self.robot_runtime is not None:
+                from planning.constraints.arm_posture import preference_for
+                kinematics = self.kinematics or getattr(self.robot_runtime, 'kinematics', None)
+                posture = preference_for(kinematics)
+                if posture is not None:
+                    normalized['_arm_posture_chain'] = posture.joint_chain()
             stage='planning'
             trajectory=self.client.plan(normalized,snapshot,robot_object_id=ident,tool=self.tool)
             worker_verified=bool(trajectory.get('diagnostics',{}).get('gpu_collision_validation'))
