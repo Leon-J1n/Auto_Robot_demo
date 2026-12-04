@@ -75,7 +75,7 @@ def validate_move_request(
     normalized["constraints"].setdefault("position_tolerance", 0.005)
     normalized["constraints"].setdefault("orientation_tolerance", 2.0)
     normalized["constraints"].setdefault("keep_end_effector_orientation", False)
-    normalized["constraints"].setdefault("timeout", 30.0)
+    normalized["constraints"].setdefault("timeout", 60.0)
     phase_buffers = {"transit": 0.05, "approach": 0.02, "retreat": 0.02, "contact": 0.005}
     normalized["constraints"].setdefault(
         "safety_distance", phase_buffers.get(normalized["motion"].get("phase"), 0.0)

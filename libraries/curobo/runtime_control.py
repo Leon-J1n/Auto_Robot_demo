@@ -18,7 +18,10 @@ def request_budgets(config: dict, op: str, payload: dict) -> tuple[float, float,
     """Return total, initialization and solve budgets; none extends the total."""
     request = payload.get('request') or {}
     total = positive_timeout(config.get('request_timeout', 120.), 'request_timeout')
-    requested = request.get('constraints', {}).get('timeout')
+    # ``constraints.timeout`` is a per-motion solve budget.  Clamping
+    # initialization with it makes any cold planner rebuild (build + warmup
+    # can exceed 60s) kill its own first request before it can be served.
+    requested = request.get('constraints', {}).get('timeout') if op == 'plan' else None
     if requested is not None:
         total = min(total, positive_timeout(requested, 'constraints.timeout'))
     initialization = min(total, positive_timeout(

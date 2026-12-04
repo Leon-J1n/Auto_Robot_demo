@@ -7,7 +7,7 @@
   "runtime_num_trajopt_seeds": 1,
   "ik_early_accept_score": 8.0,
   "ik_early_accept_max_joint_travel_deg": 120.0,
-  "planner_cache_size": 2,
+  "planner_cache_size": 3,
   "sphere_density": 1.0,
   "prune_collisions": true,
   "use_collision_mesh": false,
