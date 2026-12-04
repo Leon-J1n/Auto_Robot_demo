@@ -136,6 +136,50 @@ class Engine:
         self.torch=torch
         self.gpu_loaded=True
 
+    def boot_warmup(self):
+        """Pay per-process GPU costs once, at daemon start, so the first task is warm.
+
+        Only the most recently cached robot is needed: import, CUDA context, Warp
+        init, allocator growth and first kernel launches dominate the cold-start
+        cost and are shared by every planner. The real task still builds its own
+        keyed planner; nothing here is reused as a planner entry.
+        """
+        import yaml
+        self.load_gpu()
+        import curobo._src.runtime as runtime
+        from curobo.motion_planner import MotionPlanner,MotionPlannerCfg
+        from curobo.scene import Scene
+        robot_file=next(iter(sorted((CACHE/'robots').glob('*/robot_*.yml'),
+            key=lambda p:p.stat().st_mtime,reverse=True)),None)
+        if robot_file is None:
+            print('cuRobo boot warmup skipped: no cached robot model yet',flush=True)
+            return
+        started=time.monotonic()
+        model=yaml.safe_load(robot_file.read_text('utf-8'))
+        model['kinematics']['lock_joints']=model['kinematics'].get('lock_joints') or {}
+        scene_path=robot_file.parent/'scene.yml'
+        world=yaml.safe_load(scene_path.read_text('utf-8')) if scene_path.is_file() else {}
+        counts={'cuboid':max(8,len(world.get('cuboid',{}))),
+                'mesh':max(8,sum(len(world.get(kind,{})) for kind in
+                    ('mesh','sphere','cylinder','capsule')))}
+        previous=runtime.cuda_graphs if hasattr(runtime,'cuda_graphs') else False
+        runtime.cuda_graphs=False
+        planner=None
+        try:
+            planner=MotionPlanner(MotionPlannerCfg.create(robot=model,
+                scene_model=Scene.create(world).get_collision_check_world(),
+                collision_cache=counts,position_tolerance=.02,
+                orientation_tolerance=.2,use_cuda_graph=False))
+            planner.warmup(enable_graph=False,num_warmup_iterations=3)
+            self.torch.cuda.synchronize()
+        finally:
+            runtime.cuda_graphs=previous
+            if planner is not None:
+                planner.destroy()
+        print(f'cuRobo boot warmup done in {time.monotonic()-started:.1f}s '
+              f'robot={robot_file.parent.name[:16]} cuboids={counts["cuboid"]} '
+              f'meshes={counts["mesh"]}',flush=True)
+
     def convert(self,payload):
         scene=payload['scene']
         if '_runtime_collision' in scene:
@@ -301,7 +345,10 @@ class Engine:
             self.robot_model=model
             self.robot_path=robot_path
             self.settings=settings
-            counts={kind:max(8,count) for kind,count in required.items()}
+            # Fixed buffers cannot grow, so a scene that later gains objects
+            # would evict and rebuild the planner; headroom keeps it on the
+            # cheap update_world path.
+            counts={kind:max(16,2*count) for kind,count in required.items()}
             self.capacity=counts
             self.set_stage('planner_initialization')
             # Native scene creation is also used for validation before the planner is built.
@@ -341,6 +388,11 @@ class Engine:
             self.locked=dict(converted['locked_joints'])
             self.world_key=world_key
         if cached is not None:
+            # Seeds left over from the previous task bias IK onto whichever
+            # solution branch it last converged to; start each reuse fresh.
+            self.planner.reset_seed()
+            if self.linear_batch_ik is not None:
+                self.linear_batch_ik.reset_seed()
             if self.locked!=converted['locked_joints']:
                 updated=KinematicsCfg.from_robot_yaml_file(self.robot_model,lock_joints=converted['locked_joints'])
                 self.planner.kinematics.update_kinematics_config(updated.kinematics_config)
@@ -1327,7 +1379,16 @@ def _serve_daemon():
     except FileNotFoundError:
         pass
     server, token = listen_daemon(DAEMON_SOCKET)
-    engine=None
+    engine=Engine()
+    # The socket is listening already; callers connect while this warmup runs.
+    if CONFIG.get('boot_warmup', True):
+        from libraries.curobo.runtime_control import fatal_cuda_error
+        try:
+            engine.boot_warmup()
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            if fatal_cuda_error(exc):
+                raise
     try:
         while True:
             conn,_=server.accept()
