@@ -83,27 +83,17 @@ class SelfCollisionKinematicsCfg:
 
         coll_cpu = sphere_pair_distances.cpu()
         num_spheres = coll_cpu.shape[0]
-        collision_pairs = torch.zeros((num_spheres * num_spheres, 2), dtype=torch.int16)
-        collision_pairs_idx = 0
-        skip_count = 0
-        all_val = 0
-        # count number of self collisions:
-        for i in range(num_spheres):
-            if torch.max(coll_cpu[i]) == -torch.inf:
-                log_debug("skip" + str(i))
-                continue
-            for j in range(i + 1, num_spheres):
-                if coll_cpu[i, j] != -torch.inf:
-                    ix = collision_pairs_idx
-                    collision_pairs[ix, 0] = i
-                    collision_pairs[ix, 1] = j
-                    collision_pairs_idx += 1
-                else:
-                    skip_count += 1
-                all_val += 1
-
+        # Collect valid upper-triangle pairs in one vectorized pass. A Python
+        # loop with per-element tensor indexing costs ~11us on slow CPUs and
+        # dominates planner construction for ~2400 spheres (~33s).
+        collision_pairs = torch.triu(
+            coll_cpu != -torch.inf, diagonal=1
+        ).nonzero(as_tuple=False)
+        collision_pairs_idx = collision_pairs.shape[0]
+        all_val = num_spheres * (num_spheres - 1) // 2
+        skip_count = all_val - collision_pairs_idx
         collision_pairs = (
-            collision_pairs[:collision_pairs_idx, :].contiguous().clone().to(device=device)
+            collision_pairs.to(dtype=torch.int16).contiguous().to(device=device)
         )
         num_self_collisions = collision_pairs.shape[0]
         max_threads_per_block = 512
