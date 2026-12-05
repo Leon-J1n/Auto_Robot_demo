@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .conversion.assets import fingerprint
 
@@ -59,7 +60,8 @@ def build_runtime_robot(converted: dict, defaults: dict, cache: Path, compiled: 
                 'self_ignores': compiled['self_ignores'], 'margin': compiled['margin']}
     key = fingerprint(settings)[:16]
     path = Path(converted['robot_dir']) / f'robot_{key}.yml'
-    if not path.exists():
+    model = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else None
+    if not model or not model["kinematics"].get("cspace"):
         templates = cache / 'runtime_spheres'
         templates.mkdir(parents=True, exist_ok=True)
         builder = RobotBuilder(converted['urdf'], converted['robot_dir'], tool_frames=[converted['tool_frame']])
@@ -87,8 +89,15 @@ def build_runtime_robot(converted: dict, defaults: dict, cache: Path, compiled: 
         config.self_collision_ignore = compiled['self_ignores']
         config.self_collision_buffer = {name: compiled['margin'] / 2 for name in spheres}
         config.collision_sphere_buffer = 0.
-        builder.save(config, str(path))
-    model = yaml.safe_load(path.read_text('utf-8'))
+        # The upstream builder can log an allocation error and still save a
+        # partial YAML. Never publish it as a reusable robot configuration.
+        with TemporaryDirectory(dir=path.parent) as directory:
+            temporary = Path(directory) / path.name
+            builder.save(config, str(temporary))
+            model = yaml.safe_load(temporary.read_text('utf-8'))
+            if not model['kinematics'].get('cspace'):
+                raise RuntimeError('cuRobo failed to build the runtime joint configuration; see worker.log')
+            temporary.replace(path)
     model['kinematics']['cspace']['default_joint_position'] = [
         converted['positions'][name] for name in model['kinematics']['cspace']['joint_names']]
     return model, str(path), settings

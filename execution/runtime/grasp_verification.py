@@ -2,7 +2,18 @@
 from copy import deepcopy
 
 
+from time import perf_counter
+
+
 def verify_command_grasp(backend, row):
+    started = perf_counter()
+    try:
+        return _verify_command_grasp(backend, row)
+    finally:
+        row['verification_s'] = perf_counter() - started
+
+
+def _verify_command_grasp(backend, row):
     controller = getattr(backend, 'gripper_controller', None)
     if controller is None:
         return row

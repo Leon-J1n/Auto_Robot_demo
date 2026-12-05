@@ -11,8 +11,8 @@ def connect_daemon(path, timeout=2.0):
     tcp = os.name == 'nt' or not hasattr(socket, 'AF_UNIX')
     if tcp:
         record = json.loads(path.read_text(encoding='utf-8'))
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         address = ('127.0.0.1', int(record['port']))
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     else:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         address = str(path)
@@ -27,6 +27,15 @@ def connect_daemon(path, timeout=2.0):
     except BaseException:
         sock.close()
         raise
+
+
+def daemon_is_running(path):
+    """Probe the local worker endpoint without starting a worker or changing state."""
+    try:
+        with connect_daemon(path, timeout=.5):
+            return True
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return False
 
 
 def listen_daemon(path):

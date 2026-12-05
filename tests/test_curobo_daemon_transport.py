@@ -84,3 +84,45 @@ def test_persistent_read_timeout_reports_actual_stage(tmp_path, monkeypatch):
         client.call('prepare')
     assert error.value.curobo_error['error_code'] == 'CUROBO_TIMEOUT'
     assert client.socket is None
+
+
+def test_task_mode_tracks_live_daemon_and_ignores_old_mode_file(tmp_path, monkeypatch):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from demo import run_demo
+    from libraries.curobo import mode
+
+    # Keep the endpoint short enough for a Unix socket on every test host.
+    with TemporaryDirectory() as project:
+        monkeypatch.setattr(mode, 'PROJECT', Path(project))
+        monkeypatch.setattr(run_demo, '_run', lambda *args, gpu, **kwargs: gpu)
+        cache = Path(project) / '.cache/curobo'
+        cache.mkdir(parents=True)
+        path = cache / 'worker.sock'
+        saved = cache / 'mode.json'
+
+        def run(**options):
+            return run_demo.run('commands.json', output_dir=tmp_path / 'output', **options)
+
+        saved.write_text('{"mode": "gpu"}')
+        assert run() is False
+        assert run(gpu=True) is True
+
+        saved.write_text('{"mode": "cpu"}')
+        server, token = transport.listen_daemon(path)
+        server.settimeout(5)
+        def accept_probe():
+            conn, _ = server.accept()
+            with conn, conn.makefile('r', encoding='utf-8') as reader:
+                transport.authenticate_daemon(conn, reader, token)
+
+        with server:
+            thread = threading.Thread(target=accept_probe, daemon=True)
+            thread.start()
+            try:
+                assert run() is True
+                assert run(gpu=False) is False
+            finally:
+                thread.join(timeout=5)
+        assert path.exists()  # Closed listener left its endpoint behind.
+        assert run() is False

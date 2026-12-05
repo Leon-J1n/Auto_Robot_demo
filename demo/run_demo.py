@@ -443,11 +443,8 @@ def _resolve_command_file(command_file):
 def _default_gpu_mode(explicit):
     if explicit is not None:
         return bool(explicit)
-    try:
-        from libraries.curobo.mode import get_mode
-        return get_mode() == 'gpu'
-    except Exception:
-        return False
+    from libraries.curobo.mode import get_mode
+    return get_mode() == 'gpu'
 
 
 def run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
@@ -457,8 +454,10 @@ def run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
     if collision_model not in (None, 'proxy', 'precise'):
         raise ValueError('collision_model_invalid')
     output = output_dir if output_dir is not None else _default_output_dir(command_file)
-    gpu = _default_gpu_mode(gpu)
     with output_lock(output), command_timing_scope():
+        mode_source = 'daemon' if gpu is None else 'explicit'
+        gpu = _default_gpu_mode(gpu)
+        print(f"planning_mode|backend={'gpu' if gpu else 'cpu'}|source={mode_source}", flush=True)
         return _run(command_file, catalog=catalog, scene_file=scene_file, backend_name=backend_name,
                     output_dir=output, viewer=viewer, collision_probe=collision_probe,
                     object_library_url=object_library_url, start_object_library=start_object_library,
@@ -733,7 +732,6 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
 
         from planning.planners.curobo import CuroboPlanner
         from libraries.curobo.client import shared_client
-        robotwin_fixed_scene = gpu and backend_name == 'mujoco' and not collision_probe
         # Keep the isolated GPU worker alive when this module is used as a
         # task runner.  Each subsequent task still sends a fresh runtime scene
         # to worker.prepare(), which updates or rebuilds the planner as needed.
@@ -747,11 +745,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             collision_checker=checker,
             client=curobo_client,
             kinematics=kin,
-            fixed_simulation_scene=robotwin_fixed_scene,
         )
-        if robotwin_fixed_scene:
-            print('warning|robotwin_fixed_scene|simulation only; frozen gripper, no payload or non-table obstacles',
-                  flush=True)
         motion_actions = {
             "linear": MoveLinearAction(robot_runtime=backend, kinematics=kin,
                                        collision_checker=checker, trajectory_callback=prepare_trajectory,
@@ -786,8 +780,9 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             return _use_curobo(_deep_merge(resources.scene['move_defaults'], request), gpu=gpu)
 
         execute_motion.uses_curobo = retreat_uses_curobo
+        execute_motion.plan_gpu_candidate = curobo_action.plan_for_execution
 
-        if robotwin_fixed_scene:
+        if gpu and backend_name == 'mujoco' and not collision_probe:
             stage = 'curobo_startup_warmup'
             warmup_started = perf_counter()
             sync.sync(backend, kin, checker)

@@ -224,19 +224,7 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                 retry = deepcopy(resolved)
                 evidence = retry['visual_estimate']
                 selected_height = float(evidence['placement_height_offset_m'])
-                heights = _placement_heights(evidence)
-                candidates = []
-                for candidate in resolved['candidates']:
-                    surface = np.asarray(candidate['world_from_grasp'], dtype=float).copy()
-                    surface[2, 3] -= float(candidate.get('placement_height_offset_m', selected_height))
-                    for height in heights:
-                        pose = surface.copy()
-                        pose[2, 3] += height
-                        candidates.append({**candidate, 'placement_height_offset_m': height,
-                            'world_from_grasp': pose.tolist(),
-                            'world_from_control': (pose @ np.linalg.inv(
-                                np.asarray(resolved['control_from_grasp']))).tolist()})
-                retry.update(candidates=candidates, placement_height_search_pending=True)
+                retry.update(candidates=self._expanded_place_candidates(resolved), placement_height_search_pending=True)
                 evidence['placement_height_selected'] = False
                 recovery = {'trigger': 'cached_place_pose_infeasible',
                             'previous_height_offset_m': selected_height,
@@ -372,7 +360,7 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
             self.backend.contact_target_object_id = previous_id
 
     def _search_place_heights(self, resolved, kin, checker, seed, **kwargs):
-        """Find the lowest feasible offset using the monotone-height assumption."""
+        """Search offsets, including the interior when both endpoints fail."""
         attempts = []
         heights = sorted({float(c['placement_height_offset_m']) for c in resolved['candidates']})
         groups = {
@@ -420,16 +408,25 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                     else:
                         upper = middle
                         selected = result
+            else:
+                # The support surface and nearby obstacles can bound a
+                # feasible band even when neither endpoint is reachable.
+                for index in range(1, len(heights) - 1):
+                    result = test(index)
+                    if result['choice'] is not None:
+                        selected = result
+                        break
 
         # Keep diagnostics in physical height order and make inferred results
         # explicit; only measured candidates contribute elapsed time.
         for index, height in enumerate(heights):
             result = tested.get(height)
             if result is None:
-                if selected is None:
-                    success = False
-                    reason = 'all higher tested heights were infeasible'
-                elif index < heights.index(selected['attempt']['placement_height_offset_m']):
+                if heights[-1] in tested and not tested[heights[-1]]['attempt']['success']:
+                    attempts.append({'placement_height_offset_m': height, 'success': None,
+                                     'evaluated': False, 'inferred_by_monotonicity': False})
+                    continue
+                if index < heights.index(selected['attempt']['placement_height_offset_m']):
                     success = False
                     reason = 'binary search inferred infeasible below the selected height'
                 else:
@@ -473,8 +470,35 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                                           'y': reference['pixel']['y'] + crop_origin[1]}
         return estimate
 
+    @staticmethod
+    def _expanded_place_candidates(resolved):
+        # Cached approach poses already include a height offset. Return to the
+        # original observed surface before enumerating absolute offsets again.
+        if resolved.get('placement_height_search_pending'):
+            return resolved['candidates']
+        evidence = resolved['visual_estimate']
+        calibration = np.linalg.inv(resolved['control_from_grasp'])
+        candidates = []
+        for source in resolved['candidates']:
+            surface = np.asarray(source['world_from_grasp'], dtype=float).copy()
+            surface[2, 3] -= float(source.get('placement_height_offset_m', evidence['placement_height_offset_m']))
+            for height in _placement_heights(evidence):
+                pose = surface.copy()
+                pose[2, 3] += height
+                candidates.append({**source, 'placement_height_offset_m': height,
+                    'world_from_grasp': pose.tolist(), 'world_from_control': (pose @ calibration).tolist()})
+        return candidates
+
+    def select_gpu_place(self, resolved, search):
+        candidates = self._expanded_place_candidates(resolved)
+        return self._choose_place_point({**resolved, 'candidates': candidates}, search)
+
     def _select_place_height(self, resolved, kin, checker, seed, **kwargs):
-        choice, attempts = self._search_place_heights(resolved, kin, checker, seed, **kwargs)
+        return self._choose_place_point(resolved, lambda point:
+            self._search_place_heights(point, kin, checker, seed, **kwargs))
+
+    def _choose_place_point(self, resolved, search):
+        choice, attempts = search(resolved)
         original_fallback = resolved['visual_estimate'].get('placement_center_fallback', {})
         if choice is not None:
             if original_fallback.get('used'):
@@ -539,8 +563,7 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                     'world_from_grasp': shifted.tolist(),
                     'world_from_control': (shifted @ np.linalg.inv(transform)).tolist()})
             alternative = {**resolved, 'candidates': candidates, 'visual_estimate': estimate}
-            choice, alternative_attempts = self._search_place_heights(
-                alternative, kin, checker, seed, **kwargs)
+            choice, alternative_attempts = search(alternative)
             fallback['attempts'].append({'world_point': estimate['world_point'],
                 'height_attempts': alternative_attempts, 'success': choice is not None,
                 'elapsed_s': perf_counter() - point_started})

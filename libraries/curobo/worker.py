@@ -1,6 +1,8 @@
 """Private JSON-line worker. Official cuRobo source is loaded only in this process."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from functools import wraps
 import json
 import os
 from pathlib import Path
@@ -48,8 +50,32 @@ class CuroboNoPath(RuntimeError):
     pass
 
 
+@contextmanager
+def measure(engine, stage):
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        timings = getattr(engine, 'request_timing', None)
+        if timings is not None:
+            entry = timings.setdefault(stage, {'s': 0.0, 'calls': 0})
+            entry['s'] += time.perf_counter() - started
+            entry['calls'] += 1
+
+
+def measured(stage):
+    def decorate(method):
+        @wraps(method)
+        def wrapped(self, *args, **kwargs):
+            with measure(self, stage):
+                return method(self, *args, **kwargs)
+        return wrapped
+    return decorate
+
+
 class Engine:
     LINEAR_IK_BATCH_SIZE=4
+    COLLISION_BATCH_SIZE=128
 
     def __init__(self, progress=None):
         import numpy as np
@@ -57,12 +83,17 @@ class Engine:
         from libraries.curobo.conversion.assets import AssetStore
         from libraries.curobo.conversion.scene import SceneConverter
         self.AssetStore,self.SceneConverter=AssetStore,SceneConverter
+        from libraries.curobo.scene_sync import SceneBaseline
+        self.scene_baseline = SceneBaseline()
+        self.converted_revision = None
+        self.synced_conversion = None
         self.converters={}
         self.planner=None
         # The active fields below are a view onto one entry in this cache.
         # Keeping the entries alive lets the daemon switch back to a robot
         # without rebuilding its MotionPlanner and CUDA graphs.
         self.planner_cache=OrderedDict()
+        self.payload_capacities={}
         self.linear_batch_ik=None
         self.planner_key=None
         self.locked=None
@@ -91,7 +122,7 @@ class Engine:
         entry={name:getattr(self,name,None) for name in (
             'planner','linear_batch_ik','planner_key','locked','world_key',
             'capacity','robot_model','robot_path','settings','warmup_strategy',
-            'policy_key','convex_self_pairs','cuda_graphs')}
+            'policy_key','convex_self_pairs','cuda_graphs','live_arm','assembly_key','attachment')}
         self.planner_cache[self.planner_key]=entry
 
     def _destroy_planner_entry(self, entry):
@@ -149,13 +180,15 @@ class Engine:
         import curobo._src.runtime as runtime
         from curobo.motion_planner import MotionPlanner,MotionPlannerCfg
         from curobo.scene import Scene
-        robot_file=next(iter(sorted((CACHE/'robots').glob('*/robot_*.yml'),
-            key=lambda p:p.stat().st_mtime,reverse=True)),None)
-        if robot_file is None:
-            print('cuRobo boot warmup skipped: no cached robot model yet',flush=True)
-            return
         started=time.monotonic()
-        model=yaml.safe_load(robot_file.read_text('utf-8'))
+        for robot_file in sorted((CACHE/'robots').glob('*/robot_*.yml'),
+                                 key=lambda p:p.stat().st_mtime,reverse=True):
+            model=yaml.safe_load(robot_file.read_text('utf-8'))
+            if model and model['kinematics'].get('cspace'):
+                break
+        else:
+            print('cuRobo boot warmup skipped: no complete cached robot model yet',flush=True)
+            return
         model['kinematics']['lock_joints']=model['kinematics'].get('lock_joints') or {}
         scene_path=robot_file.parent/'scene.yml'
         world=yaml.safe_load(scene_path.read_text('utf-8')) if scene_path.is_file() else {}
@@ -169,8 +202,8 @@ class Engine:
             planner=MotionPlanner(MotionPlannerCfg.create(robot=model,
                 scene_model=Scene.create(world).get_collision_check_world(),
                 collision_cache=counts,position_tolerance=.02,
-                orientation_tolerance=.2,use_cuda_graph=False))
-            planner.warmup(enable_graph=False,num_warmup_iterations=3)
+                orientation_tolerance=.2,use_cuda_graph=False,num_trajopt_seeds=1))
+            self.warmup_pose_ik(planner, planner.default_joint_state.clone().unsqueeze(0))
             self.torch.cuda.synchronize()
         finally:
             runtime.cuda_graphs=previous
@@ -183,8 +216,12 @@ class Engine:
     def convert(self,payload):
         scene=payload['scene']
         if '_runtime_collision' in scene:
-            from libraries.curobo.conversion.runtime import convert_runtime
-            converted = convert_runtime(scene, CACHE)
+            from libraries.curobo.conversion.runtime import DEFAULT_PAYLOAD_CAPACITY, convert_runtime
+            snapshot = scene['_runtime_collision']
+            arm = (snapshot.get('arm_model'), tuple(snapshot['joint_names']))
+            converted = convert_runtime(scene, CACHE, min_payload_capacity=self.payload_capacities.get(arm, DEFAULT_PAYLOAD_CAPACITY))
+            if 'live_attachment' in converted:
+                self.payload_capacities[arm] = converted['live_attachment']['capacity']
             if converted.get('fixed_simulation_scene'):
                 converted = self._normalize_fixed_scene(converted)
             return converted
@@ -300,7 +337,7 @@ class Engine:
         # IK/LBFGS. Use eager GPU execution for this bridge until that capture
         # path is qualified; the asset-only entry retains upstream graphs.
         graph_setting=self.defaults.get('runtime_cuda_graphs',False)
-        if converted.get('planning_proxy') and (request or {}).get('target',{}).get('type') == 'joint':
+        if converted.get('planning_proxy') and not converted.get('live_attachment') and (request or {}).get('target',{}).get('type') == 'joint':
             graph_setting=self.defaults.get('runtime_proxy_cuda_graphs', True)
         if not isinstance(graph_setting,bool):
             raise ValueError('runtime_cuda_graphs must be a boolean')
@@ -322,6 +359,10 @@ class Engine:
         world_changed=previous_world_key!=world_key
         required={'cuboid':len(converted['world'].get('cuboid',{})),
             'mesh':sum(len(converted['world'].get(kind,{})) for kind in ('mesh','sphere','cylinder','capsule'))}
+        proxy = converted.get('planning_proxy') or {}
+        live_arm = None
+        if is_runtime and not converted.get('fixed_simulation_scene'):
+            live_arm = (proxy.get('arm_model'), tuple(converted['active_names']))
         cached=self.planner_cache.get(key)
         if cached is not None and any(count>cached.get('capacity',{}).get(kind,0)
                                       for kind,count in required.items()):
@@ -337,6 +378,15 @@ class Engine:
             self.planner=None
             self.linear_batch_ik=None
             self.planner_key=None
+            # Free superseded topology or exhausted payload capacity before
+            # allocating a replacement on a memory-constrained GPU.
+            if live_arm is not None:
+                stale = [k for k, entry in self.planner_cache.items()
+                         if entry.get('live_arm') == live_arm and entry.get('assembly_key') != converted['robot_key']]
+                for old_key in stale:
+                    self._destroy_planner_entry(self.planner_cache.pop(old_key))
+            self.live_arm = live_arm
+            self.assembly_key = converted['robot_key']
             import gc
             gc.collect()
             self.torch.cuda.empty_cache()
@@ -376,13 +426,22 @@ class Engine:
                 robot=RobotCfg.create(model)
                 convex=ConvexSelf(converted['convex_self'],robot,converted,self.compiled_policy)
                 self.convex_self_pairs=convex.pair_count
-            self.planner=MotionPlanner(MotionPlannerCfg.create(robot=robot,scene_model=world,
-                collision_cache=counts or None,**kwargs))
+            planner_cfg = MotionPlannerCfg.create(robot=robot, scene_model=world,
+                                                   collision_cache=counts or None, **kwargs)
+            if is_runtime and planner_cfg.graph_planner_config is not None:
+                # PRM pads even a two-node query to this batch size. Bound GPU
+                # scratch space for full arm + payload geometry; all nodes are checked.
+                graph_cfg = planner_cfg.graph_planner_config
+                graph_cfg.feasibility_buffer_size = min(graph_cfg.feasibility_buffer_size, self.COLLISION_BATCH_SIZE)
+            self.planner = MotionPlanner(planner_cfg)
             if self.compiled_policy is not None:
                 from libraries.curobo.policy_checker import PolicyCollisionChecker
                 scene = self.planner.scene_collision_checker
                 scene.checker = PolicyCollisionChecker(device_cfg=scene.device_cfg)
-                scene.checker.configure(scene, self.planner.kinematics, converted, self.compiled_policy)
+            self.attachment = None
+            if converted.get('live_attachment'):
+                from libraries.curobo.live_attachment import LiveAttachment
+                self.attachment = LiveAttachment(self.planner.kinematics)
             self.warmup_strategy=None
             self.planner_key=key
             self.locked=dict(converted['locked_joints'])
@@ -402,19 +461,30 @@ class Engine:
                     self.linear_batch_ik.reset_seed()
                 self.locked=dict(converted['locked_joints'])
             if self.world_key!=world_key:
-                self.planner.update_world(Scene.create(converted['world']).get_collision_check_world())
-                self.world_key=world_key
+                # Record the actual buffer state even if later endpoint validation
+                # rejects this request and skips the final cache save.
+                cached['world_key'] = None
+                with measure(self, 'world_update'):
+                    self.planner.update_world(Scene.create(converted['world']).get_collision_check_world())
+                self.world_key = cached['world_key'] = world_key
             if self.compiled_policy is not None:
-                scene = self.planner.scene_collision_checker
-                scene.checker.configure(scene, self.planner.kinematics, converted, self.compiled_policy)
                 if getattr(self, 'policy_key', None) != self.compiled_policy['fingerprint']:
                     self.planner.reset_seed()
                     if self.linear_batch_ik is not None:
                         self.linear_batch_ik.reset_seed()
                     if self.planner.graph_planner is not None:
                         self.planner.graph_planner.reset_buffer()
+        if self.compiled_policy is not None:
+            if converted.get('live_attachment'):
+                self.attachment.update(self.planner.kinematics, converted, self.compiled_policy)
+            scene = self.planner.scene_collision_checker
+            scene.checker.configure(scene, self.planner.kinematics, converted, self.compiled_policy)
         self.policy_key = None if self.compiled_policy is None else self.compiled_policy['fingerprint']
         report={'planner_reused':planner_reused}
+        if converted.get('live_attachment'):
+            live = converted['live_attachment']
+            report.update(planner_key=key, payload_spheres=len(live['spheres']),
+                          payload_capacity=live['capacity'])
         if self.compiled_policy is not None and check_endpoints:
             self.set_stage('endpoint_validation')
             self.validate_runtime_endpoints(converted, request)
@@ -425,10 +495,10 @@ class Engine:
             except Exception:
                 self.planner_key=None
                 raise
-        if startup_warmup and converted.get('fixed_simulation_scene') and self.warmup_strategy!='startup':
+        if startup_warmup and converted.get('planning_proxy') and self.warmup_strategy!='startup':
             self.set_stage('warmup')
             try:
-                self.warmup_fixed_scene(converted)
+                self.warmup_runtime_scene(converted)
             except Exception:
                 self.planner_key=None
                 raise
@@ -490,13 +560,24 @@ class Engine:
             self.planner.graph_planner.feasibility_rollout.reset_cuda_graph()
         return strategy
 
-    def warmup_fixed_scene(self,converted):
+    @staticmethod
+    def warmup_pose_ik(planner, state):
+        # A full synthetic trajectory materializes interpolated collision spheres
+        # for every waypoint. Exercise FK and collision-aware IK at one pose.
+        goal = planner.compute_kinematics(state).tool_poses.as_goal()
+        planner.ik_solver.solve_pose(goal, current_state=state)
+        planner.ik_solver.reset_seed()
+
+    def warmup_runtime_scene(self,converted):
         from curobo.types import JointState
 
-        self.planner.warmup(enable_graph=self.cuda_graphs,num_warmup_iterations=1)
+        initial=self.joint_state(converted)
+        self.warmup_pose_ik(self.planner, initial)
+        if self.cuda_graphs and self.planner.graph_planner is not None:
+            self.planner.graph_planner.warmup(num_warmup_iterations=1)
         size=self.LINEAR_IK_BATCH_SIZE
         solver=self.linear_ik_solver(size)
-        position=self.joint_state(converted).position.repeat(size,1)
+        position=initial.position.repeat(size,1)
         state=JointState.from_position(position,joint_names=self.planner.joint_names)
         goal=self.planner.compute_kinematics(state).tool_poses.as_goal()
         seed_count=min(32,self.planner.ik_solver.config.num_seeds)
@@ -578,6 +659,7 @@ class Engine:
         goal=goal_state.position[0].detach().cpu().numpy()
         return self.plan_joint_waypoints(converted,request,self.np.stack((start,goal)))
 
+    @measured('direct')
     def plan_joint_waypoints(self,converted,request,waypoints):
         from libraries.curobo.linear import timed_joint_line
         from planning.constraints.collision_sampling import collision_sampling_settings
@@ -594,12 +676,12 @@ class Engine:
                 raise
             return None
         joint_samples=self.torch.as_tensor(samples,device='cuda',dtype=self.torch.float32)
-        metrics=self.planner.graph_planner.auxiliary_rollout.compute_metrics_from_action(
-            joint_samples.unsqueeze(1))
-        feasible=metrics.costs_and_constraints.get_feasible(
-            include_all_hybrid=False,sum_horizon=True).reshape(-1)
-        if not bool(feasible.all()):
-            return None
+        rollout = self.planner.graph_planner.auxiliary_rollout
+        for chunk in joint_samples.split(self.COLLISION_BATCH_SIZE):
+            metrics = rollout.compute_metrics_from_action(chunk.unsqueeze(1))
+            feasible = metrics.costs_and_constraints.get_feasible(include_all_hybrid=False, sum_horizon=True)
+            if not bool(feasible.all()):
+                return None
         return {'joint_names':self.planner.joint_names,'positions':samples,'timestamps':stamps,
             'velocity':velocities,'acceleration':accelerations,'jerk':jerks}
 
@@ -674,9 +756,10 @@ class Engine:
             stages = self.ik_candidate_stages(solver, goal, previous, seed_configs)
             for _ in range(2):
                 started = time.perf_counter()
-                positions, valid = next(stages)
-                solutions = positions[:batch_size].detach().cpu().numpy()
-                successes = valid[:batch_size].detach().cpu().numpy()
+                with measure(self, 'ik_seed' if _ == 0 else 'ik_refine'):
+                    positions, valid = next(stages)
+                    solutions = positions[:batch_size].detach().cpu().numpy()
+                    successes = valid[:batch_size].detach().cpu().numpy()
                 rows = [self.distinct_ik_solutions(row[mask], seed, bounds, periods)
                         for row, mask, seed in zip(solutions, successes, seeds)]
                 ik_time += time.perf_counter() - started
@@ -691,7 +774,8 @@ class Engine:
             try:
                 samples,stamps,velocities,accelerations,jerks=timed_joint_line(
                     joints,limit_arrays,velocity_scale=min(1.,float(constraints['velocity_scale'])),
-                    acceleration_scale=float(constraints['acceleration_scale']),resolution_rad=min(resolution,.01))
+                    acceleration_scale=float(constraints['acceleration_scale']),resolution_rad=min(resolution,.01),
+                    blend_waypoints=True)
             except ValueError as error:
                 if 'exceeds collision validation capacity' not in str(error):
                     raise
@@ -893,6 +977,7 @@ class Engine:
                 distinct.append(candidate)
         return np.asarray(distinct).reshape(-1, len(reference))
 
+    @measured('detour')
     def validated_graph_path(self, converted, request, current_state, endpoints):
         start, goal = self.torch.as_tensor(endpoints, device=current_state.position.device,
                                            dtype=current_state.position.dtype)
@@ -927,6 +1012,11 @@ class Engine:
         limits = self.planner.kinematics.config.kinematics_config.joint_limits.position
         limits = limits.detach().cpu().numpy().T
         periods = self.joint_periods(converted)
+        from libraries.curobo.pose_search import select_pose_path
+        planning = request.get('planning', {})
+        mode = planning.get('mode', 'auto')
+        allow_detour = (planning.get('planner_type') != 'direct' and
+                        (mode == 'collision_free' or (mode == 'auto' and planning.get('allow_replan'))))
         batches=0
         refinement_batches = 0
         for first in range(0,len(poses),size):
@@ -938,11 +1028,12 @@ class Engine:
                               position=pose[:,:3].reshape(size,1,1,1,3).contiguous(),
                               quaternion=pose[:,3:].reshape(size,1,1,1,4).contiguous())
             stages = self.ik_candidate_stages(solver, goal, seed_state)
-            def read_batch():
-                positions, valid = next(stages)
-                return positions[:len(group)].detach().cpu().numpy(), valid[:len(group)].detach().cpu().numpy()
+            def read_batch(stage):
+                with measure(self, stage):
+                    positions, valid = next(stages)
+                    return positions[:len(group)].detach().cpu().numpy(), valid[:len(group)].detach().cpu().numpy()
 
-            solutions, successes = read_batch()
+            solutions, successes = read_batch('ik_seed')
             refined = False
             batches += 1
             for row in range(len(group)):
@@ -952,60 +1043,34 @@ class Engine:
                     return sorted(((self.ik_path_score(points, limits, request), points) for points in endpoints),
                                   key=lambda item: item[0])
 
-                ranked = rank_candidates()
-                if not refined:
-                    for attempt, (score, endpoints) in enumerate(ranked, 1):
-                        if not self.ik_quality_met(score, endpoints, periods):
-                            continue
-                        if time.perf_counter() >= deadline:
-                            raise TimeoutError('cuRobo pose candidate planning exceeded its budget')
-                        direct = self.plan_joint_waypoints(converted, request, endpoints)
-                        if direct is not None:
-                            return direct, {'selected_index': first + row, 'candidate_count': len(targets),
-                                            'ik_batches': batches, 'ik_solutions': len(ranked),
-                                            'ik_paths_checked': attempt, 'joint_path_cost': score[0],
-                                            'ik_refinement_attempted': bool(refinement_batches), 'used_trajopt': False}
-                    if time.perf_counter() >= deadline:
-                        raise TimeoutError('cuRobo pose candidate planning exceeded its budget')
-                    solutions, successes = read_batch()
-                    refinement_batches += 1
-                    refined = True
-                    ranked = rank_candidates()
+                def ranked_stages():
+                    nonlocal solutions, successes, refined, refinement_batches
+                    yield rank_candidates(), not refined
+                    if not refined:
+                        solutions, successes = read_batch('ik_refine')
+                        refinement_batches += 1
+                        refined = True
+                        yield rank_candidates(), False
 
-                best = None
-                blocked = []
-                for attempt, (score, endpoints) in enumerate(ranked, 1):
-                    if time.perf_counter() >= deadline:
-                        raise TimeoutError('cuRobo pose candidate planning exceeded its budget')
-                    direct = self.plan_joint_waypoints(converted, request, endpoints)
-                    if direct is not None:
-                        diagnostics = {'selected_index': first + row, 'candidate_count': len(targets),
-                                       'ik_batches': batches, 'ik_solutions': len(ranked),
-                                       'ik_paths_checked': attempt, 'joint_path_cost': score[0],
-                                       'ik_refinement_attempted': True, 'used_trajopt': False}
-                        if alternatives:
-                            return direct, diagnostics
-                        best = (score, direct)
-                        break
-                    blocked.append(endpoints)
-                if not alternatives:
-                    # A blocked short branch may still beat the best direct path.
-                    # Test detours to those retained IK endpoints and rank actual travel.
-                    for endpoints in blocked:
-                        if time.perf_counter() >= deadline:
-                            break
-                        if best and np.abs(endpoints[1] - reference).sum() > best[0][0]:
-                            continue
-                        path = self.validated_graph_path(converted, request, current_state, endpoints)
-                        if path is not None:
-                            score = self.ik_path_score(path['positions'], limits, request)
-                            if best is None or score < best[0]:
-                                best = (score, path)
-                    if best:
-                        return best[1], {'ik_solutions': len(ranked), 'joint_path_cost': best[0][0],
-                                         'ik_refinement_attempted': True, 'used_trajopt': False}
+                def detour(points):
+                    return self.validated_graph_path(converted, request, current_state, points)
+
+                best, checks = select_pose_path(
+                    ranked_stages(), deadline=deadline,
+                    direct=lambda points: self.plan_joint_waypoints(converted, request, points),
+                    detour=detour if allow_detour else None,
+                    path_score=lambda points: self.ik_path_score(points, limits, request),
+                    quality_met=lambda score, points: self.ik_quality_met(score, points, periods))
+                if best is not None:
+                    score, path = best
+                    return path, {**checks, 'selected_index': first + row, 'candidate_count': len(targets),
+                                  'ik_batches': batches, 'joint_path_cost': score[0],
+                                  'ik_refinement_attempted': bool(refinement_batches), 'used_trajopt': False}
+                if not alternatives and allow_detour:
                     return None, None
 
+        if not allow_detour:
+            raise CuroboNoPath('No direct joint path reaches the requested pose candidates')
         strategy={key:value for key,value in request['strategy_params'].items() if key!='pose_target_candidates_world'}
         for index,target in enumerate(targets):
             remaining=deadline-time.perf_counter()
@@ -1180,10 +1245,10 @@ class Engine:
                            'solve_time':solve_time,'total_time':elapsed if linear or timed_joint else float(result.total_time)}}
         if isinstance(planned, dict) and 'pose_ik_selection' in planned:
             trajectory['diagnostics']['pose_ik_selection'] = planned['pose_ik_selection']
+        if pose_batch is not None:
+            trajectory['diagnostics']['pose_target_batch']=pose_batch
         if joint_direct:
             trajectory['diagnostics']['joint_direct_validation_samples']=len(planned['positions'])
-            if pose_batch is not None:
-                trajectory['diagnostics']['pose_target_batch']=pose_batch
         elif timed_joint and planned.get('graph_path'):
             trajectory['diagnostics']['joint_graph_validation_samples']=len(planned['positions'])
         elif timed_joint and planned.get('seed_selection') is not None:
@@ -1209,6 +1274,7 @@ class Engine:
                 trajectory[{'velocity':'velocities','acceleration':'accelerations','jerk':'jerks'}[name]]=array.tolist()
         return trajectory
 
+    @measured('path_validation')
     def validate_gpu_path(self,positions,joint_names,resolution):
         np,torch=self.np,self.torch
         indices=[joint_names.index(name) for name in self.planner.joint_names]
@@ -1313,6 +1379,7 @@ def _process_payload(payload, engine, request_started):
         print(f'cuRobo stage={stage} elapsed_s={elapsed:.3f} request_id={payload.get("request_id")}',
             file=sys.stderr,flush=True)
     try:
+        engine.request_timing = {}
         engine.progress = progress
         if payload['op']=='doctor':
             engine.load_gpu()
@@ -1340,7 +1407,24 @@ def _process_payload(payload, engine, request_started):
         else:
             started=time.perf_counter()
             engine.set_stage('conversion')
-            converted=engine.convert(payload)
+            sync = payload.get('scene_sync')
+            converted = None
+            if sync is not None:
+                previous = engine.scene_baseline.snapshot
+                if not engine.scene_baseline.accept(sync):
+                    return {'ok': False, 'error': {'error_code': 'CUROBO_SCENE_SYNC_MISS',
+                        'error_message': 'Worker requires the full runtime collision scene'}}, False
+                current = engine.scene_baseline.snapshot
+                if 'edits' in sync and sync['base'] == engine.converted_revision:
+                    from libraries.curobo.conversion.runtime import update_runtime_poses
+                    converted = update_runtime_poses(previous, current, engine.synced_conversion, sync['edits'])
+                payload = {**payload, 'scene': {'_runtime_collision': current}}
+            reused_conversion = converted is not None
+            if converted is None:
+                converted = engine.convert(payload)
+            if sync is not None:
+                engine.converted_revision = sync['revision']
+                engine.synced_conversion = dict(converted)
             conversion_time=time.perf_counter()-started
             if payload['op']=='inspect':
                 result=converted
@@ -1354,9 +1438,14 @@ def _process_payload(payload, engine, request_started):
                     result=report
                 elif payload['op']=='plan':
                     result=engine.plan(converted,request)
-                    result['diagnostics'].update(conversion_time=conversion_time,preparation_time=preparation_time)
+                    result['diagnostics'].update(stage_timing=engine.request_timing, conversion_time=conversion_time,preparation_time=preparation_time)
                 else:
                     raise ValueError('Unknown worker operation')
+                if sync is not None:
+                    diagnostics = result['diagnostics'] if payload['op'] == 'plan' else result
+                    diagnostics['scene_sync'] = {
+                        'reused_conversion': reused_conversion,
+                        'world_updated': 'world_update' in engine.request_timing}
         return {'ok':True,'result':result}, False
     except Exception as exc:
         from libraries.curobo.runtime_control import fatal_cuda_error
@@ -1365,7 +1454,9 @@ def _process_payload(payload, engine, request_started):
         return {'ok':False,'error':{'error_code':'CUROBO_CUDA_FATAL' if fatal else 'CUROBO_FAILED',
             'error_message':str(exc),'failed_stage':getattr(engine,'stage','initialization'),
             'recoverable':not fatal,'worker_restart_required':fatal,
-            'details':{'log_file':str(CACHE/'worker.log')}}}, fatal
+            'scene_revision':getattr(getattr(engine, 'scene_baseline', None), 'revision', None),
+            'details':{'log_file':str(CACHE/'worker.log'),
+                       'stage_timing':getattr(engine, 'request_timing', {})}}}, fatal
 
 
 def _serve_daemon():
@@ -1379,17 +1470,16 @@ def _serve_daemon():
     except FileNotFoundError:
         pass
     server, token = listen_daemon(DAEMON_SOCKET)
-    engine=Engine()
-    # The socket is listening already; callers connect while this warmup runs.
-    if CONFIG.get('boot_warmup', True):
-        from libraries.curobo.runtime_control import fatal_cuda_error
-        try:
-            engine.boot_warmup()
-        except Exception as exc:
-            traceback.print_exc(file=sys.stderr)
-            if fatal_cuda_error(exc):
-                raise
     try:
+        try:
+            engine=Engine()
+            if CONFIG.get('boot_warmup', True):
+                engine.boot_warmup()
+            else:
+                print('cuRobo boot warmup skipped: disabled by configuration', flush=True)
+        except Exception as exc:
+            print(f'cuRobo boot warmup failed: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
+            raise
         while True:
             conn,_=server.accept()
             with conn:
@@ -1460,6 +1550,7 @@ def main():
             reply={'ok':False,'error':{'error_code':'CUROBO_CUDA_FATAL' if fatal else 'CUROBO_FAILED',
                 'error_message':str(exc),'failed_stage':getattr(engine,'stage','initialization'),
                 'recoverable':not fatal,'worker_restart_required':fatal,
+            'scene_revision':getattr(getattr(engine, 'scene_baseline', None), 'revision', None),
                 'details':{'log_file':str(CACHE/'worker.log')}}}
         reply['request_id']=payload.get('request_id')
         print('@@CUROBO@@'+json.dumps(reply,allow_nan=False,default=str),file=PROTOCOL,flush=True)

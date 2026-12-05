@@ -26,7 +26,18 @@ class CuroboPlanner:
             from libraries.curobo.runtime_scene import FixedSimulationScene
             self.fixed_simulation_scene=FixedSimulationScene(robot_runtime,collision_checker)
         self.client=client or CuroboClient(self.config.get('runtime'))
+        from libraries.curobo.scene_sync import SceneBaseline
+        self._scene_sync = SceneBaseline() if isinstance(self.client, CuroboClient) else None
         self._own_client=client is None
+        self._prepared_motion = None
+
+    def _sync_options(self, request):
+        if (self._scene_sync is not None and self.fixed_simulation_scene is None
+                and self.scene_provider is None and self.scene is None
+                and (request or {}).get('scene') is None and self.robot_runtime is not None
+                and hasattr(self.collision_checker, 'tool_geoms')):
+            return {'scene_sync': self._scene_sync}
+        return {}
 
     def _snapshot(self,request=None):
         from libraries.curobo.runtime_scene import runtime_snapshot
@@ -54,27 +65,42 @@ class CuroboPlanner:
             constraints = validate_move_request(_deep_merge(defaults, current_request), self.config)['constraints']
             if self.fixed_simulation_scene is not None:
                 return self.fixed_simulation_scene.snapshot(constraints, getattr(self.client, 'cache', None))
+            if self._sync_options(request):
+                from libraries.curobo.runtime_policy import export_runtime
+                resources = self.robot_runtime.resources
+                collision = export_runtime(self.robot_runtime, self.collision_checker, constraints,
+                                           self.client.cache, _for_gpu=True)
+                # Runtime conversion consumes measured collision geometry. The
+                # authored scene only supplies these two host-side request defaults.
+                return {'_runtime_collision': collision,
+                        'move_defaults': resources.scene.get('move_defaults', {}),
+                        'named_targets': resources.scene.get('named_targets', {})}, resources.robot_object['object_id_in_scene']
             return runtime_snapshot(self.robot_runtime, collision_checker=self.collision_checker,
                 constraints=constraints, cache_dir=getattr(self.client, 'cache', None))
         raise ValueError('Provide the current scene JSON or a scene_provider')
 
     def prepare(self,scene=None,request=None):
-        snapshot,ident=self._snapshot({'scene':scene} if scene is not None else request)
+        source = {'scene':scene} if scene is not None else request
+        snapshot,ident=self._snapshot(source)
         from demo.interaction.command_converter import _deep_merge
         from atomic_action.motion.common.utils.validation import validate_move_request
         defaults=_deep_merge(snapshot.get('move_defaults',{}),self.config.get('move_defaults',{}))
         normalized=validate_move_request(_deep_merge(defaults,request or {
             'target':{'type':'joint','joint_positions':[0.]*6}}))
-        return self.client.prepare(snapshot,robot_object_id=ident,tool=self.tool,request=normalized)
+        return self.client.prepare(snapshot,robot_object_id=ident,tool=self.tool,request=normalized, **self._sync_options(source))
 
     def plan(self,request):
         return self._run(request,execute=False)
+
+    def plan_for_execution(self, request):
+        """Keep one verified candidate for the immediately following motion."""
+        return self._run(request, execute=False, retain=True)
 
     def execute(self,request,**kwargs):
         # RRT-specific prepared trajectories are never reused by this backend.
         return self._run(request,execute=self.robot_runtime is not None)
 
-    def _run(self,request,*,execute):
+    def _run(self,request,*,execute,retain=False):
         checker = self.collision_checker
         target = request.get('target_body_name')
         previous = None
@@ -82,12 +108,13 @@ class CuroboPlanner:
             previous = set(getattr(checker, 'allowed_target_names', ()))
             checker.set_allowed_target_names({str(target)})
         try:
-            return self._run_scoped(request, execute=execute)
+            prepared, self._prepared_motion = self._prepared_motion, None
+            return self._run_scoped(request, execute=execute, retain=retain, prepared=prepared)
         finally:
             if previous is not None:
                 checker.set_allowed_target_names(previous)
 
-    def _run_scoped(self,request,*,execute):
+    def _run_scoped(self,request,*,execute,retain=False,prepared=None):
         started=time.perf_counter()
         timing={}
         trajectory=None
@@ -98,7 +125,9 @@ class CuroboPlanner:
         try:
             from demo.interaction.command_converter import _deep_merge
             from atomic_action.motion.common.utils.validation import validate_move_request
+            capture_start = time.perf_counter()
             snapshot,ident=self._snapshot(request)
+            timing['scene_snapshot'] = time.perf_counter() - capture_start
             defaults=_deep_merge(snapshot.get('move_defaults',{}),self.config.get('move_defaults',{}))
             normalized=validate_move_request(_deep_merge(defaults,request))
             path_type=normalized['motion']['path_type']
@@ -142,7 +171,14 @@ class CuroboPlanner:
                 if posture is not None:
                     normalized['_arm_posture_chain'] = posture.joint_chain()
             stage='planning'
-            trajectory=self.client.plan(normalized,snapshot,robot_object_id=ident,tool=self.tool)
+            signature = snapshot.get('_runtime_collision', {}).get('state_signature')
+            reuse = (execute and prepared is not None and signature is not None
+                     and prepared[0] == signature and prepared[1] == normalized)
+            trajectory = (prepared[2] if reuse else
+                          self.client.plan(normalized, snapshot, robot_object_id=ident, tool=self.tool,
+                                           **self._sync_options(request)))
+            if reuse:
+                selection['reused_prepared_plan'] = True
             worker_verified=bool(trajectory.get('diagnostics',{}).get('gpu_collision_validation'))
             if (offsets or pose_candidates or self.fixed_simulation_scene is not None
                     or snapshot.get('_runtime_collision',{}).get('planning_proxy')) and not worker_verified:
@@ -221,6 +257,11 @@ class CuroboPlanner:
                 execution['planned_duration']=trajectory['duration']
             else:
                 execution=None
+            if retain and worker_verified and signature is not None:
+                self._prepared_motion = (signature, deepcopy(normalized), trajectory)
+            if reuse:
+                # Candidate selection already accounts for this planning time.
+                timing.update(planning=0., conversion=0., preparation=0.)
             timing['total']=time.perf_counter()-started
             return {'success':True,'status':'completed','selection':selection,'trajectory':trajectory,
                     'execution_result':execution,'planned_only':not execute,'timing':timing,

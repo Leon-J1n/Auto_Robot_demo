@@ -217,7 +217,7 @@ class CuroboClient:
             except socket.timeout as exc:
                 raise queue.Empty from exc
             if not line:
-                raise RuntimeError('cuRobo daemon connection closed')
+                raise ConnectionResetError('cuRobo daemon connection closed')
             if not line.startswith(PREFIX.encode('ascii')):
                 continue
             reply=json.loads(line[len(PREFIX):])
@@ -304,13 +304,43 @@ class CuroboClient:
                 raise exception
             return reply['result']
 
-    def prepare(self, scene, *, robot_object_id=None, tool=None, request=None):
+    def _sync_motion(self, op, request, snapshot, baseline):
+        with self._lock:
+            for full in (False, True):
+                started = time.perf_counter()
+                message = baseline.message(snapshot, full=full)
+                encode_time = time.perf_counter() - started
+                try:
+                    result = self.call(op, request=request, scene_sync=message)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    if full:
+                        raise
+                    continue
+                except RuntimeError as exc:
+                    error = getattr(exc, 'curobo_error', {})
+                    if not full and error.get('error_code') in {'CUROBO_SCENE_SYNC_MISS', 'CUROBO_WORKER_EXITED'}:
+                        continue
+                    if error.get('scene_revision') == message['revision']:
+                        baseline.revision, baseline.snapshot = message['revision'], snapshot
+                    raise
+                baseline.revision, baseline.snapshot = message['revision'], snapshot
+                diagnostics = result['diagnostics'] if op == 'plan' else result
+                diagnostics['scene_sync'] = {**diagnostics.get('scene_sync', {}),
+                    'mode': 'full' if 'full' in message else 'delta',
+                    'edits': len(message.get('edits', ())), 'diff_time_s': encode_time}
+                return result
+
+    def prepare(self, scene, *, robot_object_id=None, tool=None, request=None, scene_sync=None):
+        if scene_sync is not None:
+            return self._sync_motion('prepare', request, scene['_runtime_collision'], scene_sync)
         return self.call('prepare',scene=scene,robot_object_id=robot_object_id,tool=tool,request=request)
 
     def doctor(self):
         return self.call('doctor')
 
-    def plan(self, request, scene, *, robot_object_id=None, tool=None):
+    def plan(self, request, scene, *, robot_object_id=None, tool=None, scene_sync=None):
+        if scene_sync is not None:
+            return self._sync_motion('plan', request, scene['_runtime_collision'], scene_sync)
         return self.call('plan',request=request,scene=scene,robot_object_id=robot_object_id,tool=tool)
 
     def inspect_scene(self, scene, *, robot_object_id=None, tool=None):

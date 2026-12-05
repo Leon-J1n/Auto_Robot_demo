@@ -39,6 +39,8 @@ def world_limits(compiled: dict, sphere_geometries: list[int], obstacle_geometri
     """Build [sphere, obstacle-slot] thresholds; padded slots stay disabled."""
     result = np.full((len(sphere_geometries), len(obstacle_geometries)), IGNORE_DISTANCE, dtype=np.float32)
     for row, first in enumerate(sphere_geometries):
+        if first == -1:
+            continue
         for column, second in enumerate(obstacle_geometries):
             if second is None:
                 continue

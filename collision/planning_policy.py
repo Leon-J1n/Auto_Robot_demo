@@ -42,7 +42,7 @@ def planning_signature(runtime, checker, *, include_state=True, include_proxy_bo
             (checker, ('scene_revision', 'allow_gripper_environment_contact', 'support_geoms',
                 '_lift_clearance_pairs', '_lift_ignored_payload_geoms', 'allowed_target_names',
                 '_physical_closure_target', '_ignore_collisions', 'excluded', 'adjacent',
-                '_arm_environment_geom_pairs',
+                '_arm_environment_geom_pairs', '_arm_link_names',
                 'carrying_safety_distance',
                 'geoms', 'tool_geoms', 'robot_bodies', 'dynamic_names', 'body_names',
                 '_lift_ignored_payload_names', 'tcp_site_id')),
@@ -91,6 +91,45 @@ def _pair_topology(checker):
     return result
 
 
+def contact_bodies(checker, name, object_id):
+    """Resolve one scene object (or a named link) and its MuJoCo descendants."""
+    runtime = checker.backend
+    if name is None and object_id is None:
+        return set()
+    if object_id is not None:
+        for obj in runtime.resources.scene.get('objects', ()):
+            if str(obj.get('object_id_in_scene')) == str(object_id):
+                name = obj['object_name_in_scene']
+                break
+    root = runtime.object_ids.get(name)
+    if root is None and name in checker.body_names:
+        root = checker.body_names.index(name)
+    if not root or root in checker.robot_bodies:
+        return set()
+    bodies = {int(root)}
+    # MuJoCo numbers parents before children.
+    for body in range(root + 1, runtime.model.nbody):
+        if int(runtime.model.body_parentid[body]) in bodies:
+            bodies.add(body)
+    return bodies
+
+
+def grasp_contact_geometry(checker):
+    """Return the selected target geoms and remaining arm/fixture exemptions."""
+    runtime = checker.backend
+    target_geoms = set()
+    arm_pairs = getattr(checker, '_arm_environment_geom_pairs', frozenset())
+    if not runtime.gripper_controller.held_name:
+        closure = getattr(checker, '_physical_closure_target', None)
+        target_id = getattr(runtime, 'contact_target_object_id', None)
+        bodies = contact_bodies(checker, getattr(runtime, 'contact_target', None) or closure,
+                                target_id if target_id is not None else closure)
+        if bodies:
+            target_geoms = {g for g in checker.geoms if int(runtime.model.geom_bodyid[g]) in bodies}
+            arm_pairs = frozenset(pair for pair in arm_pairs if pair.isdisjoint(target_geoms))
+    return target_geoms, arm_pairs
+
+
 def freeze_policy(checker, joints, safety_distance: float, *, avoid_collision: bool = True,
                   gripper_width=None, allowed_geom_ids=None) -> tuple[dict, object]:
     """Return a JSON policy and an independent, current kinematic probe."""
@@ -126,28 +165,7 @@ def freeze_policy(checker, joints, safety_distance: float, *, avoid_collision: b
                    for a, b, support in getattr(probe, '_pairs', ())}
     allowed, thresholds, base_thresholds = [], [], []
     allowed_names = set(getattr(checker, 'allowed_target_names', ())) | set(map(str, allowed_geom_ids or ()))
-    # The runtime target is sometimes carried only as an object id (the web
-    # bridge deliberately does not expose an internal body name).  Resolve it
-    # against the scene before freezing the policy so the planning proxy gets
-    # the same narrow gripper->target allowance as the articulated checker.
-    runtime = checker.backend
-    target_object_id = (getattr(runtime, 'contact_target_object_id', None)
-                        or getattr(checker, '_physical_closure_target', None))
-    if target_object_id is not None:
-        for obj in getattr(getattr(runtime, 'resources', None), 'scene', {}).get('objects', ()):
-            if str(obj.get('object_id_in_scene')) != str(target_object_id):
-                continue
-            for key in ('object_name_in_scene',):
-                if obj.get(key):
-                    allowed_names.add(str(obj[key]))
-            for component in obj.get('components', ()):
-                if component.get('component_type') == 'Semantic':
-                    semantic = component.get('properties', {}) or {}
-                    if semantic.get('semantic_name'):
-                        allowed_names.add(str(semantic['semantic_name']))
-            break
-    if getattr(runtime, 'contact_target', None):
-        allowed_names.add(str(runtime.contact_target))
+    target_geoms, arm_pairs = grasp_contact_geometry(checker)
     held = getattr(checker.backend.gripper_controller, 'held_name', None)
     held_body = getattr(checker.backend, 'object_ids', {}).get(held)
     attached_bodies = set()
@@ -162,7 +180,7 @@ def freeze_policy(checker, joints, safety_distance: float, *, avoid_collision: b
                         break
                     ancestor = int(model.body_parentid[ancestor])
     planned_bodies = checker.robot_bodies | attached_bodies
-    moving = checker.tool_geoms | {
+    moving = checker.tool_geoms | target_geoms | {
         g for g in checker.geoms if checker.body_names[int(model.geom_bodyid[g])] in checker.dynamic_names
         or int(model.geom_bodyid[g]) in attached_bodies
     }
@@ -186,7 +204,6 @@ def freeze_policy(checker, joints, safety_distance: float, *, avoid_collision: b
     ignored |= ~(robot_a | robot_b) & (ba != held_body) & (bb != held_body)
     ignored[moving_pair] = dynamic_ignored
     ignored |= internal | np.isin(aa, list(lift_ignored)) | np.isin(zz, list(lift_ignored))
-    arm_pairs = getattr(checker, '_arm_environment_geom_pairs', ())
     if arm_pairs:
         ignored |= np.fromiter((frozenset((int(a), int(b))) in arm_pairs for a, b in zip(aa, zz)), dtype=bool)
     if not avoid_collision:
@@ -212,7 +229,7 @@ def freeze_policy(checker, joints, safety_distance: float, *, avoid_collision: b
         'avoid_collision': requested_avoid_collision, 'collision_override': not avoid_collision,
         'allowed_pairs': allowed,
         'arm_environment_pairs': [sorted(pair) for pair in sorted(
-            getattr(checker, '_arm_environment_geom_pairs', ()), key=lambda pair: tuple(sorted(pair)))],
+            arm_pairs, key=lambda pair: tuple(sorted(pair)))],
         'distance_overrides': thresholds, 'scene_revision': int(getattr(checker, 'scene_revision', 0)),
         'base_distance_overrides': base_thresholds,
         'held_name': getattr(checker.backend.gripper_controller, 'held_name', None),

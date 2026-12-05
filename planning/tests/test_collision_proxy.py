@@ -41,7 +41,7 @@ class ProxyGeometryTests(unittest.TestCase):
             raw = export_runtime(runtime, checker, {'safety_distance': .003}, directory)
             self.assertEqual(simplify_snapshot(raw)['planning_proxy']['arm_profile'], 'ur3')
 
-    def test_arm_profile_only_refines_the_selected_model_and_not_payload(self):
+    def test_legacy_snapshot_uses_profile_overrides_and_excludes_payload(self):
         import trimesh
 
         with tempfile.TemporaryDirectory() as directory:
@@ -62,6 +62,82 @@ class ProxyGeometryTests(unittest.TestCase):
                     self.assertEqual(result['policy']['distance_overrides'], [[0, 1, .005]])
                     self.assertEqual(result['geometries'][0] != conservative['geometries'][0], model.startswith('ur'))
             self.assertIsNone(conservative['planning_proxy']['arm_profile'])
+
+    def test_runtime_membership_refines_arm_and_payload_without_refitting_unlisted_tool(self):
+        import trimesh
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'part.obj'
+            trimesh.convex.convex_hull([[0., 0., 0.], [.06, 0., 0.], [0., .04, 0.],
+                                       [.01, .02, .05]]).export(path)
+            geoms = [geometry(i, i + 1, robot=True, kind='mesh', name=name)
+                     for i, name in enumerate(('base', 'forearm', 'wrist', 'custom_tool', 'load'))]
+            for g in geoms:
+                g['file_path'] = str(path)
+            legacy = snapshot(geoms, overrides=[[1, 3, .008]])
+            raw = dict(legacy, arm_model='unlisted', arm_bodies=[1, 2, 3], payload_bodies=[5])
+            cache = {}
+            previous = simplify_snapshot(legacy, point_cache=cache)
+            result = simplify_snapshot(raw, point_cache=cache, geometry_template=previous)
+            for i in range(5):
+                self.assertEqual(previous['geometries'][i] != result['geometries'][i], i in (0, 1, 2, 4))
+            self.assertEqual(result, simplify_snapshot(raw))
+            self.assertEqual(result['policy']['distance_overrides'], [[1, 3, .008]])
+            self.assertEqual(result['policy']['safety_distance'], .003)
+
+    def test_payload_preserves_separate_solids_in_one_policy_group(self):
+        pieces = [geometry(i, 5, robot=True, center=(x, 0., 0.), size=(.02, .015, .01))
+                  for i, x in enumerate((-.10, .10))]
+        raw = dict(snapshot(pieces, allowed=[(0, 1)]), payload_bodies=[5], arm_bodies=[])
+        fitted = simplify_snapshot(raw)['geometries']
+        self.assertEqual(len(fitted), 1)
+        centers = np.array([ball['center'] for ball in fitted[0]['spheres']])
+        radii = np.array([ball['radius'] for ball in fitted[0]['spheres']])
+        self.assertGreater((np.linalg.norm(centers, axis=1) - radii).min(), .05)
+        grid = np.array(list(product(*[np.linspace(-r, r, 11) for r in pieces[0]['size']])))
+        for piece in pieces:
+            points = grid + np.array(piece['matrix'])[:3, 3]
+            distances = np.linalg.norm(points[:, None, :] - centers, axis=-1) - radii
+            self.assertLessEqual(distances.min(axis=1).max(), 1.e-10)
+
+    def test_arm_primitive_surfaces_and_solid_remain_covered_in_link_coordinates(self):
+        from scipy.spatial.transform import Rotation
+
+        directions = np.array(list(product(np.linspace(-1, 1, 9), repeat=3)))
+        directions = directions[np.max(abs(directions), axis=1) == 1]
+        unit = directions / np.linalg.norm(directions, axis=1)[:, None]
+        angle = np.linspace(0., 2 * np.pi, 65)
+        rotation = Rotation.from_rotvec([.3, -.6, .2]).as_matrix()
+        offset = np.array([.11, -.07, .21])
+        for kind in ('box', 'ellipsoid', 'cylinder', 'capsule', 'sphere'):
+            with self.subTest(kind=kind):
+                size = np.array([.052, .075, .032])
+                if kind == 'box':
+                    surface = directions * size
+                elif kind == 'ellipsoid':
+                    surface = unit * size
+                elif kind == 'sphere':
+                    surface = unit * size[0]
+                else:
+                    rim = size[0] * np.column_stack((np.cos(angle), np.sin(angle)))
+                    surface = np.vstack([np.column_stack((rim, np.full(len(rim), z)))
+                                         for z in np.linspace(-size[1], size[1], 17)])
+                    if kind == 'capsule':
+                        caps = unit * size[0]
+                        caps[:, 2] += np.sign(caps[:, 2]) * size[1]
+                        surface = np.vstack((surface, caps))
+                geom = geometry(0, 1, robot=True, kind=kind, size=size, center=offset)
+                transform = np.array(geom['matrix'])
+                transform[:3, :3] = rotation
+                geom['matrix'] = transform.tolist()
+                raw = dict(snapshot([geom]), arm_bodies=[1])
+                spheres = simplify_snapshot(raw)['geometries'][0]['spheres']
+                centers = np.array([s['center'] for s in spheres])
+                radii = np.array([s['radius'] for s in spheres])
+                for scale in (0., .5, .9, 1.):
+                    points = (surface * scale) @ rotation.T + offset
+                    distances = np.linalg.norm(points[:, None] - centers, axis=-1)
+                    self.assertTrue(np.all((distances <= radii + 1.e-10).any(axis=1)))
 
     def test_convex_cover_keeps_interior_and_discards_empty_box_corners(self):
         import trimesh
@@ -84,6 +160,42 @@ class ProxyGeometryTests(unittest.TestCase):
         distances = np.linalg.norm(points[:, None] - centers, axis=-1)
         self.assertTrue(np.all((distances <= radii + 1.e-10).any(axis=1)))
         self.assertLess(len(spheres), len(_cover_box(np.zeros(3), np.full(3, .08), .02)))
+
+    def test_clipped_spheres_cover_the_solid_and_reduce_sloped_face_overhang(self):
+        import trimesh
+        from scipy.spatial.transform import Rotation
+
+        # A thin, skewed tetrahedron exercises both signs of the plane normals.
+        vertices = np.array([[0., 0., 0.], [.09, .01, .02],
+                             [.02, .07, .01], [.04, .03, .035]])
+        transform = np.eye(4)
+        transform[:3, :3] = Rotation.from_rotvec([.25, -.32, .62]).as_matrix()
+        transform[:3, 3] = [.1, .2, .3]
+        with tempfile.TemporaryDirectory() as directory:
+            mesh = Path(directory) / 'sloped.obj'
+            trimesh.convex.convex_hull(vertices).export(mesh)
+            geom = dict(kind='mesh', size=[1.] * 3, file_path=str(mesh), matrix=transform)
+            cache = {}
+            whole = _cover_convex_mesh(geom, .015, cache)
+            clipped = _cover_convex_mesh(geom, .015, cache, clip_cells=True)
+
+        world = vertices @ transform[:3, :3].T + transform[:3, 3]
+        weights = np.array([w for w in product(range(17), repeat=3) if sum(w) <= 16]) / 16
+        samples = world[0] + weights @ (world[1:] - world[0])
+        centers = np.array([s['center'] for s in clipped])
+        radii = np.array([s['radius'] for s in clipped])
+        distances = np.linalg.norm(samples[:, None] - centers, axis=-1)
+        self.assertTrue(np.all((distances <= radii + 1.e-10).any(axis=1)))
+
+        # Compare the furthest sphere surface along the base face's outward normal.
+        normal = np.cross(world[1] - world[0], world[2] - world[0])
+        normal /= np.linalg.norm(normal)
+        if normal @ (world[3] - world[0]) > 0:
+            normal = -normal
+        def overhang(spheres):
+            return max((s['center'] - world[0]) @ normal + s['radius'] for s in spheres)
+
+        self.assertLess(overhang(clipped), overhang(whole) - .001)
 
     def test_repeated_gripper_geometry_reuses_mesh_vertices(self):
         import trimesh

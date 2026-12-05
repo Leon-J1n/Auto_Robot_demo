@@ -19,7 +19,7 @@ def matrix(position, rotation) -> np.ndarray:
 
 
 def export_runtime(runtime, checker, constraints: dict, cache_dir=None, *, _raw=False,
-                   gripper_width=None, allowed_geom_ids=None, _template=None, _source_template=None) -> dict:
+                   gripper_width=None, allowed_geom_ids=None, _template=None, _source_template=None, _for_gpu=False) -> dict:
     """Snapshot one motion without modifying the simulator or live policy."""
     import mujoco
 
@@ -31,14 +31,26 @@ def export_runtime(runtime, checker, constraints: dict, cache_dir=None, *, _raw=
             override = override or bool(getattr(current, '_ignore_collisions', False))
             current = current._checker
         effective = {**constraints, 'avoid_collision': False} if override else constraints
-        result = proxy.export_runtime(effective)
-        if initial != planning_signature(runtime, checker):
-            raise ConversionError('Runtime changed while exporting the planning proxy')
+        # GPU snapshots are private read-only views retained for the next delta.
+        result = (dict(proxy.prepare(effective, need_cpu_pairs=False)) if _for_gpu
+                  else proxy.export_runtime(effective))
+        # Capture the execution controller's grasp frame, independently of the
+        # measured physics pose used by the shared CPU planning proxy.
+        controller = runtime.gripper_controller
+        if getattr(controller, 'base_id', None) is not None:
+            mount = {'parent': int(controller.base_id)}
+            if result['payload_bodies']:
+                mount['body'] = int(runtime.object_ids[controller.held_name])
+                mount['matrix'] = np.asarray(controller.relative_pose).reshape(4, 4).tolist()
+            result['planning_mount'] = mount
         result['state_signature'] = initial
         if override:
+            result['policy'] = dict(result['policy'])
             result['policy']['avoid_collision'] = constraints.get('avoid_collision', True)
             result['policy']['collision_override'] = True
             result['policy']['fingerprint'] = hashlib.sha256((result['policy']['fingerprint'] + ':explicit_override').encode()).hexdigest()
+        if initial != planning_signature(runtime, checker):
+            raise ConversionError('Runtime changed while exporting the planning proxy')
         return result
 
     model = runtime.model
@@ -89,6 +101,10 @@ def export_runtime(runtime, checker, constraints: dict, cache_dir=None, *, _raw=
                         attached.add(body)
                         break
                     ancestor = int(model.body_parentid[ancestor])
+    arm_links = getattr(checker, '_arm_link_names', None)
+    tool_bodies = {int(model.geom_bodyid[g]) for g in getattr(checker, 'tool_geoms', ())}
+    arm_bodies = {body for body in robot_bodies - tool_bodies
+                  if arm_links is None or body == root or checker.body_names[body] in arm_links}
     assembly = robot_bodies | attached
     world = {i: matrix(data.xpos[i], data.xmat[i]) for i in range(model.nbody)}
     active = {int(j): i for i, j in enumerate(runtime.joint_ids)}
@@ -167,11 +183,9 @@ def export_runtime(runtime, checker, constraints: dict, cache_dir=None, *, _raw=
             entry['matrix'] = (np.linalg.inv(world[body]) @ pose if entry['robot'] else pose).tolist()
             geometries.append(entry)
     if _template is not None:
-        from copy import deepcopy
-        geometries = deepcopy(_template['geometries'])
-        for entry in geometries:
-            if not entry['robot']:
-                entry['matrix'] = (world[entry['body']] @ np.asarray(entry['local_matrix'])).tolist()
+        geometries = [entry if entry['robot'] else
+                      {**entry, 'matrix': (world[entry['body']] @ np.asarray(entry['local_matrix'])).tolist()}
+                      for entry in _template['geometries']]
     site = int(checker.tcp_site_id)
     tcp_body = int(model.site_bodyid[site])
     arm_xml = getattr(getattr(runtime, 'resources', None), 'robot_xml', None)
@@ -182,7 +196,7 @@ def export_runtime(runtime, checker, constraints: dict, cache_dir=None, *, _raw=
                 if _template is not None else {}),
         'schema_version': 1, 'policy': policy, 'state_signature': initial_signature, 'arm_model': arm_model,
         'body_world': {str(i): value.tolist() for i, value in world.items()},
-        'bodies': bodies, 'geometries': geometries,
+        'bodies': bodies, 'geometries': geometries, 'arm_bodies': sorted(arm_bodies),
         'root': root, 'base_world': world[root].tolist(), 'payload_bodies': sorted(attached),
         'joint_names': list(runtime.joint_names), 'joints': runtime.get_joint_positions().tolist(),
         'tcp_body': tcp_body, 'tcp_local': matrix(model.site_pos[site],

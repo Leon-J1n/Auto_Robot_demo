@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 
 import numpy as np
+from scipy.interpolate import BPoly
 from scipy.spatial.transform import Rotation, Slerp
 
 from .conversion.scene import goal_in_base
@@ -167,8 +168,9 @@ def search_ik_branches(initial, waypoint_count, solve_candidates, validate_path,
 
 
 def timed_joint_line(waypoints, limits, *, velocity_scale, acceleration_scale,
-                     resolution_rad, cartesian_step=0.002, max_sample_dt=0.02):
-    """Sample a stop-at-waypoint C2 joint path within velocity, acceleration and jerk bounds."""
+                     resolution_rad, cartesian_step=0.002, max_sample_dt=0.02,
+                     blend_waypoints=False):
+    """Sample a bounded C2 joint path, optionally carrying velocity through IK knots."""
     joints = np.asarray(waypoints, dtype=float)
     if joints.ndim != 2 or len(joints) < 2 or not np.isfinite(joints).all():
         raise ValueError('IK returned invalid joint waypoints')
@@ -182,32 +184,46 @@ def timed_joint_line(waypoints, limits, *, velocity_scale, acceleration_scale,
     velocity_limit, acceleration_limit, jerk_limit = bounds
     if not np.isfinite(resolution_rad) or resolution_rad <= 0 or cartesian_step <= 0 or max_sample_dt <= 0:
         raise ValueError('Linear motion sampling intervals must be positive')
-    samples, timestamps, velocities, accelerations, jerks = [], [], [], [], []
-    elapsed = 0.
-    for index, (start, end) in enumerate(zip(joints[:-1], joints[1:])):
-        delta = end - start
-        magnitude = np.abs(delta)
-        duration = max(0.025,
-                       np.max(1.875 * magnitude / velocity_limit),
-                       np.sqrt(np.max(5.774 * magnitude / acceleration_limit)),
-                       np.cbrt(np.max(60. * magnitude / jerk_limit))) * 1.01
-        steps = max(2, int(np.ceil(duration / max_sample_dt)),
-                    int(np.ceil(1.875 * np.max(magnitude) / min(resolution_rad, 0.02))),
-                    int(np.ceil(1.875 * np.linalg.norm(delta) / cartesian_step)))
-        if len(samples) + steps + 1 > 10000:
-            raise ValueError('cuRobo linear trajectory exceeds collision validation capacity')
-        progress = np.linspace(0., 1., steps + 1)[int(index > 0):]
-        smooth = 10*progress**3 - 15*progress**4 + 6*progress**5
-        speed = (30*progress**2 - 60*progress**3 + 30*progress**4) / duration
-        acceleration = (60*progress - 180*progress**2 + 120*progress**3) / duration**2
-        jerk = (60 - 360*progress + 360*progress**2) / duration**3
-        samples.extend(start + smooth[:, None] * delta)
-        timestamps.extend(elapsed + progress * duration)
-        velocities.extend(speed[:, None] * delta)
-        accelerations.extend(acceleration[:, None] * delta)
-        jerks.extend(jerk[:, None] * delta)
-        elapsed += duration
-    return tuple(np.asarray(item) for item in (samples, timestamps, velocities, accelerations, jerks))
+    delta = np.diff(joints, axis=0)
+    magnitude = np.abs(delta)
+    # With endpoint slopes between zero and the segment secant (per joint),
+    # the quintic Hermite bounds are at most 1.875, 5.774 and 60 times the
+    # displacement in normalized time. This also bounds the sample spacing.
+    durations = 1.01 * np.maximum.reduce([
+        np.full(len(delta), 0.025),
+        np.max(1.875 * magnitude / velocity_limit, axis=1),
+        np.sqrt(np.max(5.774 * magnitude / acceleration_limit, axis=1)),
+        np.cbrt(np.max(60. * magnitude / jerk_limit, axis=1)),
+    ])
+    steps = np.ceil(np.maximum.reduce([
+        np.full(len(delta), 2.), durations / max_sample_dt,
+        1.875 * magnitude.max(axis=1) / min(resolution_rad, 0.02),
+        1.875 * np.linalg.norm(delta, axis=1) / cartesian_step,
+    ]))
+    if steps.sum() + 1 > 10000:
+        raise ValueError('cuRobo linear trajectory exceeds collision validation capacity')
+
+    velocity = np.zeros_like(joints)
+    if blend_waypoints:
+        slopes = delta / durations[:, None]
+        left, right = slopes[:-1], slopes[1:]
+        # Share a tangent at each knot. A joint that reverses direction or
+        # stays fixed needs zero velocity there; other joints keep moving.
+        velocity[1:-1] = np.where(np.sign(left) == np.sign(right),
+                                  np.sign(left) * np.minimum(np.abs(left), np.abs(right)), 0.)
+
+    # Quintic Bezier controls impose the shared velocity and zero acceleration
+    # on both sides of each knot, with stationary start and end configurations.
+    start, end = joints[:-1], joints[1:]
+    outgoing = durations[:, None] * velocity[:-1] / 5.
+    incoming = durations[:, None] * velocity[1:] / 5.
+    controls = np.stack([start, start + outgoing, start + 2 * outgoing,
+                         end - 2 * incoming, end - incoming, end])
+    knots = np.r_[0., np.cumsum(durations)]
+    curve = BPoly(controls, knots)
+    times = np.concatenate([np.linspace(knots[i], knots[i + 1], int(count) + 1)[int(i > 0):]
+                            for i, count in enumerate(steps)])
+    return curve(times), times, curve(times, nu=1), curve(times, nu=2), curve(times, nu=3)
 
 
 def line_spec(converted, request, horizon):

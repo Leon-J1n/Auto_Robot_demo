@@ -173,6 +173,26 @@ class DemoRoutingTests(unittest.TestCase):
 
 
 class TimedJointLineTests(unittest.TestCase):
+    def test_blended_line_carries_velocity_only_through_same_direction_joints(self):
+        waypoints = np.array([[0., 0., 1.], [.15, .1, 1.], [.4, -.02, 1.]])
+        limits = {name: np.tile([[-bound], [bound]], (1, 3))
+                  for name, bound in [('velocity', .8), ('acceleration', 1.2), ('jerk', 4.)]}
+        positions, times, velocity, acceleration, jerk = timed_joint_line(
+            waypoints, limits, velocity_scale=.5, acceleration_scale=.5, resolution_rad=.01,
+            blend_waypoints=True)
+        knot, = np.flatnonzero(np.all(positions == waypoints[1], axis=1))
+        self.assertGreater(velocity[knot, 0], 0.)
+        np.testing.assert_allclose(velocity[knot, 1:], 0., atol=1e-10)
+        np.testing.assert_allclose(velocity[[0, -1]], 0., atol=1e-10)
+        np.testing.assert_allclose(acceleration[[0, knot, -1]], 0., atol=1e-10)
+        self.assertTrue(np.all(np.diff(positions[:, 0]) >= 0.))
+        self.assertTrue(np.all(positions[:, 1] <= waypoints[1, 1]))
+        self.assertTrue(np.all(np.diff(times) > 0.))
+        self.assertLessEqual(np.max(np.abs(np.diff(positions, axis=0))), .01)
+        self.assertLessEqual(np.abs(velocity).max(), .4)
+        self.assertLessEqual(np.abs(acceleration).max(), .6)
+        self.assertLessEqual(np.abs(jerk).max(), 4.)
+
     def test_samples_preserve_knots_and_motion_limits(self):
         waypoints = np.array([[0., 0.], [.2, -.1], [.4, 0.]], dtype=np.float32)
         limits = {name: np.array([[-bound, -bound], [bound, bound]], dtype=np.float32)

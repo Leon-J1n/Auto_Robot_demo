@@ -21,6 +21,9 @@ import numpy as np
 from collision.backends.simplatform_fcl import CollisionResult
 
 
+RIGID_PART_CELL_SIZE_M = .025
+MAX_GRID_CELLS = 20000
+
 DEFAULTS = dict(sphere_cell_size=.035, container_names=['Tray', 'Basket'], batch_size=32)
 
 
@@ -65,6 +68,7 @@ def _geometry_signature(checker):
         digest.update(str((values.shape, values.dtype)).encode())
         digest.update(values.tobytes())
     for value in (getattr(checker, 'geoms', ()), checker.robot_bodies, getattr(checker, 'body_names', ()),
+                  getattr(checker, '_arm_link_names', None), getattr(checker, 'tool_geoms', ()),
                   getattr(runtime.gripper_controller, 'held_name', None),
                   getattr(runtime, 'object_ids', {}),
                   getattr(getattr(getattr(runtime, 'resources', None), 'robot_xml', None), 'attrib', {})):
@@ -129,48 +133,149 @@ def _local_points(g, cache):
     return _corners(-half, half)
 
 
+def _grid_fits(widths, cell):
+    counts = np.maximum(1., np.ceil(widths / cell))
+    return np.prod(counts) <= MAX_GRID_CELLS
+
+
 def _cover_box(low, high, cell_size):
     # Each rectangular cell is wholly contained in its circumsphere. Therefore
     # the union covers the entire box, including face interiors, not just vertices.
     lengths = np.maximum(high - low, 1.e-8)
     ratios = lengths / cell_size
-    if not np.isfinite(ratios).all() or np.any(ratios > 20000):
+    if not _grid_fits(lengths, cell_size):
         raise ValueError('Proxy sphere budget exceeded; author a simpler collider')
     counts = np.maximum(1, np.ceil(ratios).astype(int))
-    if np.prod(counts) > 20000:
-        raise ValueError('Proxy sphere budget exceeded; author a simpler collider')
     widths = lengths / counts
     radius = float(np.linalg.norm(widths) / 2)
     axes = [low[i] + (np.arange(counts[i]) + .5) * widths[i] for i in range(3)]
     return [{'center': list(map(float, c)), 'radius': radius} for c in product(*axes)]
 
 
-def _cover_convex_mesh(geom, cell_size, cache):
-    """Cover a convex mesh with cells in its local frame."""
-    from scipy.spatial import ConvexHull
+def _fit_boundary_cells(centers, half, normals, slack):
+    """Circumscribe the part of each grid cell that can intersect the hull."""
+    lower, upper = centers - half, centers + half
+    for axis, normal in enumerate(normals.T):
+        # Moving a coordinate away from the inward corner consumes
+        # abs(normal) * distance of slack. Every point of cell ∩ hull
+        # lies within these intervals, even at hull edges and tips.
+        pos, neg = normal > 1.e-8, normal < -1.e-8
+        if pos.any():
+            extent = (slack[:, pos] / normal[pos]).min(axis=1)
+            upper[:, axis] = np.minimum(upper[:, axis], centers[:, axis] - half[axis] + extent)
+        if neg.any():
+            extent = (slack[:, neg] / -normal[neg]).min(axis=1)
+            lower[:, axis] = np.maximum(lower[:, axis], centers[:, axis] + half[axis] - extent)
+    valid = (lower <= upper).all(axis=1)
+    lower, upper = lower[valid], upper[valid]
+    return (lower + upper) / 2, np.linalg.norm(upper - lower, axis=1) / 2
+
+
+def _cover_convex_mesh(geom, cell_size, cache, *, clip_cells=False):
+    """Cover a convex mesh with conservative spheres in its local frame."""
+    from scipy.spatial import ConvexHull, QhullError
 
     points = _local_points(geom, cache)
-    key = ('convex-cover', sha256(points.tobytes()).digest(), float(cell_size))
+    key = ('convex-cover', sha256(points.tobytes()).digest(), float(cell_size), clip_cells)
     cached = cache.get(key)
     if cached is None:
         low, high = points.min(axis=0), points.max(axis=0)
         cells = _cover_box(low, high, cell_size)
-        hull = ConvexHull(points)
-        normals = hull.equations[:, :3]
-        offsets = -np.max(points @ normals.T, axis=0)
+        try:
+            planes = ConvexHull(points).equations
+        except QhullError:
+            # Flat or collinear source meshes still have a conservative local box.
+            planes = np.column_stack((np.vstack((np.eye(3), -np.eye(3))), np.r_[-high, low]))
+        normals = planes[:, :3]
+        plane_limits = -planes[:, 3] + 1.e-8
         widths = np.maximum(high - low, 1.e-8)
         half = widths / np.maximum(1, np.ceil(widths / cell_size)) / 2
         centers = np.asarray([sphere['center'] for sphere in cells])
         reach = np.abs(normals) @ half
-        keep = np.all(centers @ normals.T + offsets <= reach + 1.e-8, axis=1)
-        cached = (centers[keep], cells[0]['radius'])
+        fitted = []
+        # Bound the temporary cell-by-plane arrays for high-resolution meshes.
+        batch_size = max(1, 262144 // len(normals))
+        for first in range(0, len(centers), batch_size):
+            block = centers[first:first + batch_size]
+            # Slack from the most inward corner of each cell to each hull plane.
+            slack = (plane_limits + reach) - block @ normals.T
+            keep = (slack >= 0).all(axis=1)
+            block, slack = block[keep], slack[keep]
+            if clip_cells:
+                block, radii = _fit_boundary_cells(block, half, normals, slack)
+            else:
+                radii = np.full(len(block), cells[0]['radius'])
+            fitted.append(np.column_stack((block, radii)))
+        cached = np.concatenate(fitted)
         cache[key] = cached
         if len(cache) > 512:
             cache.pop(next(iter(cache)))
-    local_centers, radius = cached
     transform = np.asarray(geom['matrix'])
-    centers = local_centers @ transform[:3, :3].T + transform[:3, 3]
-    return [dict(center=center.tolist(), radius=radius) for center in centers]
+    centers = cached[:, :3] @ transform[:3, :3].T + transform[:3, 3]
+    return [dict(center=center.tolist(), radius=float(radius)) for center, radius in zip(centers, cached[:, 3])]
+
+
+def _cover_rigid_primitive(geom, cell):
+    """Fit a local box, ellipsoid or cylinder, then transform its balls to the link."""
+    size = np.asarray(geom['size'])
+    kind = geom['kind']
+    half = np.array([size[0], size[0], size[1]]) if kind == 'cylinder' else size
+    cells = _cover_box(-half, half, cell)
+    centers = np.array([s['center'] for s in cells])
+    radii = np.full(len(cells), cells[0]['radius'])
+    if kind != 'box' and np.all(half > 0):
+        # In normalized coordinates each curved cross section is a unit ball.
+        # The nearest point of the cell gives both a rejection test and a bound
+        # on each coordinate when all other coordinates are as close as possible.
+        dims = 2 if kind == 'cylinder' else 3
+        widths = np.maximum(2 * half, 1.e-8)
+        steps = widths / np.ceil(widths / cell) / 2
+        lower, upper = centers - steps, centers + steps
+        nearest = np.maximum(np.abs(centers[:, :dims]) - steps[:dims], 0) / half[:dims]
+        squares = nearest ** 2
+        slack = 1. + 1.e-12 - squares.sum(axis=1)
+        keep = slack >= 0
+        bound = half[:dims] * np.sqrt(slack[keep, None] + squares[keep])
+        lower, upper = lower[keep], upper[keep]
+        lower[:, :dims] = np.maximum(lower[:, :dims], -bound)
+        upper[:, :dims] = np.minimum(upper[:, :dims], bound)
+        centers = (lower + upper) / 2
+        radii = np.linalg.norm(upper - lower, axis=1) / 2
+    transform = np.asarray(geom['matrix'])
+    centers = centers @ transform[:3, :3].T + transform[:3, 3]
+    return [dict(center=c.tolist(), radius=float(r)) for c, r in zip(centers, radii)]
+
+
+def _cover_axial(geom, cell, *, exact_caps=False):
+    radius, half = geom['size'][:2]
+    count = max(1, int(np.ceil(2 * half / cell)))
+    axial = -half + (np.arange(count) + .5) * 2 * half / count
+    if geom['kind'] == 'capsule':
+        axial = np.r_[-half, axial, half]
+    radii = np.full(len(axial), np.hypot(radius, half / count))
+    if exact_caps and geom['kind'] == 'capsule':
+        radii[[0, -1]] = radius
+    transform = np.asarray(geom['matrix'])
+    centers = axial[:, None] * transform[:3, 2] + transform[:3, 3]
+    return [dict(center=c.tolist(), radius=float(r)) for c, r in zip(centers, radii)]
+
+
+def _cover_rigid_part(geom, cell, cache, *, mesh_cell_limit=None):
+    kind = geom['kind']
+    if kind == 'sphere':
+        return [dict(center=np.asarray(geom['matrix'])[:3, 3].tolist(), radius=float(geom['size'][0]))]
+    refined = min(cell, RIGID_PART_CELL_SIZE_M, mesh_cell_limit or cell)
+    if kind in ('capsule', 'cylinder'):
+        radius, half = geom['size'][:2]
+        if kind == 'capsule' or radius <= refined or not _grid_fits(2 * np.array([radius, radius, half]), refined):
+            return _cover_axial(geom, refined, exact_caps=True)
+        return _cover_rigid_primitive(geom, refined)
+    widths = np.ptp(_local_points(geom, cache), axis=0)
+    # Avoid making a previously supported part exceed the grid allocation limit.
+    fit_cell = refined if _grid_fits(widths, refined) else cell
+    if kind == 'mesh':
+        return _cover_convex_mesh(geom, fit_cell, cache, clip_cells=True)
+    return _cover_rigid_primitive(geom, fit_cell)
 
 
 def _gripper_spheres(g, templates, point_cache=None):
@@ -244,18 +349,23 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
     mesh_links = set(profile['convex_mesh_links']) if profile is not None else set()
     mesh_sizes = profile['mesh_cell_sizes_m'] if profile is not None else {}
     payload_bodies = set(raw.get('payload_bodies', ()))
+    # Older snapshots only identify the arm meshes explicitly listed in a profile.
+    legacy_arm_membership = 'arm_bodies' not in raw
+    arm_bodies = set(raw.get('arm_bodies', ())) - payload_bodies
     templates = json.loads((Path(__file__).with_name('proxies') / 'robotiq_2f85.json').read_text())['templates']
     limits = _limits(raw['policy'], geoms)
     groups = {}
     for i, g in enumerate(geoms):
         # Keep convex arm parts separate: a shared box around several pieces
         # fills joints/cavities and creates excessive covering spheres.
-        primitive = g['id'] if g['robot'] and g['kind'] in ('cylinder', 'capsule', 'sphere', 'mesh') else None
+        individual = g['body'] in arm_bodies or g['kind'] in ('cylinder', 'capsule', 'sphere', 'mesh')
+        primitive = g['id'] if g['robot'] and individual else None
         key = (g['body'], g['robot'], limits[i].tobytes(), primitive)
         groups.setdefault(key, []).append(i)
     reused_geometry = False
     output = None
-    if geometry_template is not None:
+    if (geometry_template is not None and raw.get('arm_bodies') == geometry_template.get('arm_bodies')
+            and raw.get('payload_bodies') == geometry_template.get('payload_bodies')):
         by_id = {g['id']: i for i, g in enumerate(geoms)}
         candidate = geometry_template['geometries']
         valid = sorted(x for g in candidate for x in g['source_geoms']) == sorted(by_id)
@@ -289,7 +399,9 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
                 if 'file_path' in geom:
                     shape['mesh_sha256'] = sha256(Path(geom['file_path']).read_bytes()).hexdigest()
                 shapes.append(shape)
-            cover_key = ('body-cover', _digest([shapes, options, arm_model, first['body'] in payload_bodies]))
+            is_arm = robot and first['body'] in arm_bodies
+            cover_key = ('body-cover', _digest([shapes, options, arm_model, legacy_arm_membership,
+                                                is_arm, first['body'] in payload_bodies]))
             cached_cover = point_cache.get(cover_key)
             if cached_cover is not None:
                 for cached in cached_cover:
@@ -341,25 +453,23 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
                                     if geoms[j]['kind'] == 'mesh' else _gripper_spheres(geoms[j], templates, point_cache))]
                     elif first['body_name'].startswith('robotiq_2f85'):
                         spheres = [s for j in selected for s in _gripper_spheres(geoms[j], templates, point_cache)]
-                    elif (len(selected) == 1 and first['kind'] == 'mesh'
+                    elif first['body'] in payload_bodies:
+                        # Fit each convex part in its own frame. Rotating a mesh into
+                        # a body-aligned box first unnecessarily fills exterior space.
+                        spheres = [sphere for j in selected for sphere in
+                                   _cover_rigid_part(geoms[j], cell, point_cache)]
+                    elif is_arm:
+                        spheres = _cover_rigid_part(first, cell, point_cache, mesh_cell_limit=mesh_sizes.get(first['name']))
+                    elif (legacy_arm_membership and len(selected) == 1 and first['kind'] == 'mesh'
                           and first['body'] not in payload_bodies
                           and (first['body_name'] in mesh_links or first['name'] in mesh_sizes)):
                         mesh_cell = min(cell, mesh_sizes.get(first['name'], cell))
-                        spheres = _cover_convex_mesh(first, mesh_cell, point_cache)
+                        spheres = _cover_convex_mesh(first, mesh_cell, point_cache, clip_cells=True)
                     elif len(selected) == 1 and first['kind'] == 'sphere':
                         transform = np.asarray(first['matrix'])
                         spheres = [dict(center=transform[:3, 3].tolist(), radius=float(first['size'][0]))]
                     elif len(selected) == 1 and first['kind'] in ('cylinder', 'capsule'):
-                        radius, half = first['size'][:2]
-                        count = max(1, int(np.ceil(2 * half / cell)))
-                        transform = np.asarray(first['matrix'])
-                        axial = -half + (np.arange(count) + .5) * 2 * half / count
-                        if first['kind'] == 'capsule':
-                            axial = np.r_[-half, axial, half]
-                        cover_radius = float(np.hypot(radius, half / count))
-                        centers = np.c_[np.zeros(len(axial)), np.zeros(len(axial)), axial]
-                        centers = centers @ transform[:3, :3].T + transform[:3, 3]
-                        spheres = [dict(center=c.tolist(), radius=cover_radius) for c in centers]
+                        spheres = _cover_axial(first, cell)
                     else:
                         spheres = _cover_box(low, high, cell)
                     item.update(kind='sphere_set', size=[0., 0., 0.], matrix=np.eye(4).tolist(), spheres=spheres)
@@ -434,7 +544,7 @@ class PlanningProxy:
         self._geometry_key = None
         self.stats = dict(builds=0, structure_hits=0, state_refreshes=0, configurations=0, path_queries=0, path_hits=0)
 
-    def prepare(self, constraints, *, allowed_geom_ids=None, gripper_width=None):
+    def prepare(self, constraints, *, allowed_geom_ids=None, gripper_width=None, need_cpu_pairs=True):
         from collision.planning_policy import planning_signature
         from libraries.curobo.runtime_policy import export_runtime
         checker = self.checker
@@ -465,17 +575,19 @@ class PlanningProxy:
                 snapshot['policy']['scene_revision'] = int(getattr(checker, 'scene_revision', 0))
                 snapshot['policy']['fingerprint'] = _digest([
                     snapshot['policy']['fingerprint'], snapshot['policy']['scene_revision'],
-                    snapshot['geometries'], snapshot['bodies']])
+                    snapshot['state_signature']])
                 self.snapshot = snapshot
                 self.geometries = snapshot['geometries']
                 self.robots = [g for g in self.geometries if g['robot']]
                 self.world = [g for g in self.geometries if not g['robot']]
                 self.world_centers = np.array([np.asarray(g['matrix'])[:3, 3] for g in self.world]).reshape(-1, 3)
                 self.world_rotations = np.array([np.asarray(g['matrix'])[:3, :3] for g in self.world]).reshape(-1, 3, 3)
-                if self._applied_lift_bounds != self.lift_bounds:
+                if self.self_pairs is not None and self._applied_lift_bounds != self.lift_bounds:
                     self._compile_pair_limits(thresholds_only=True)
                 self._key = key
                 self.stats['state_refreshes'] += 1
+                if need_cpu_pairs:
+                    self._ensure_cpu_pairs()
                 return self.snapshot
             geometry_key = (_geometry_signature(checker), key[1])
             geometry_template = self.snapshot if geometry_key == self._geometry_key else None
@@ -516,7 +628,11 @@ class PlanningProxy:
                 radii = np.array([s['radius'] for s in group['spheres']])
                 group_radii.append(np.max(np.linalg.norm(local-local.mean(axis=0),axis=1)+radii))
             self.group_radii = np.array(group_radii)
-            self._compile_pair_limits()
+            # GPU validation uses its own pair arrays. Materialize the large
+            # CPU sphere-pair tables only when a host collision query needs them.
+            self.self_pairs = self.self_pair_groups = self.self_group_limits = None
+            self.world_pairs = self.world_pair_groups = self.world_group_limits = None
+            self._applied_lift_bounds = None
             self.world_centers = np.array([np.asarray(g['matrix'])[:3, 3] for g in self.world]).reshape(-1, 3)
             self.world_rotations = np.array([np.asarray(g['matrix'])[:3, :3] for g in self.world]).reshape(-1, 3, 3)
             self.world_half = np.array([g['size'] for g in self.world]).reshape(-1, 3)
@@ -527,7 +643,17 @@ class PlanningProxy:
             while len(self._compiled) > 4:
                 self._compiled.popitem(last=False)
             self.stats['builds'] += 1
+        if need_cpu_pairs:
+            self._ensure_cpu_pairs()
         return self.snapshot
+
+    def _ensure_cpu_pairs(self):
+        if self.self_pairs is None:
+            self._compile_pair_limits()
+            saved = self._compiled[self._structure_key]
+            for name in ('self_pairs', 'self_pair_groups', 'self_group_limits', 'world_pairs',
+                         'world_pair_groups', 'world_group_limits', '_applied_lift_bounds'):
+                saved[name] = getattr(self, name)
 
     def _policy_for_lift_bounds(self):
         # Immutable source pair lists can be shared internally. Only thresholds,
@@ -607,7 +733,7 @@ class PlanningProxy:
         """Measure proxy gaps at scope entry; never copy a mesh's gap to spheres."""
         self.lift_bounds.clear()
         self._key = None
-        self.prepare(dict(safety_distance=safety_distance))
+        self.prepare(dict(safety_distance=safety_distance), need_cpu_pairs=False)
         centers = self._centers([self.checker.backend.get_joint_positions()], None)[0]
         source = set(self.checker._lift_clearance_pairs)
         for robot in self.robots:

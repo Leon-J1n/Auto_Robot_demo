@@ -9,6 +9,7 @@ import pickle
 from time import perf_counter
 
 from collision.backends.simplatform_fcl import SimPlatformFCLCollisionChecker, CollisionResult
+from collision.planning_policy import contact_bodies, grasp_contact_geometry
 from execution.resources import component
 from demo.interaction.carrying_safety import payload_pair_limit
 
@@ -349,33 +350,8 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
             target_id = (contact_target[1] if contact_target is not None and not held_target else
                          getattr(backend, 'contact_target_object_id', None)
                          or getattr(self, '_physical_closure_target', None))
-            target_bodies = set()
-            if target_id is not None:
-                for obj in backend.resources.scene['objects']:
-                    if str(obj.get('object_id_in_scene')) == str(target_id):
-                        root = backend.object_ids.get(obj.get('object_name_in_scene'))
-                        if root is not None:
-                            target_bodies.add(int(root))
-                            changed = True
-                            while changed:
-                                changed = False
-                                for body in range(1, model.nbody):
-                                    if int(model.body_parentid[body]) in target_bodies and body not in target_bodies:
-                                        target_bodies.add(body)
-                                        changed = True
-                        break
-            other_bodies = model.geom_bodyid[other_ids]
-            if target_bodies:
-                pairs = pairs[~np.isin(other_bodies, tuple(target_bodies))]
-            else:
-                target_text = str(target)
-                target_prefix = target_text.rsplit('_', 1)[0]
-                names = np.asarray([self.body_names[int(body)] for body in other_bodies])
-                matches = np.asarray([name == target_text or name.startswith(target_text + '_')
-                                      or target_text.startswith(name + '_')
-                                      or name.startswith(target_prefix + '_')
-                                      for name in names])
-                pairs = pairs[~matches]
+            target_bodies = contact_bodies(self, target, target_id)
+            pairs = pairs[~np.isin(model.geom_bodyid[other_ids], list(target_bodies))]
             tool_ids, other_ids = pairs[:, 0], pairs[:, 1]
         if not len(pairs):
             return CollisionResult(False, float('inf'), ())
@@ -591,20 +567,9 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
                                               for name in (c.get('geom1', ''), c.get('geom2', '')))
                                             and any(str(name).startswith('robotiq_2f85')
                                                     for name in (c.get('geom1', ''), c.get('geom2', '')))))
-        target_bodies = set()
-        if target_object_id is not None:
-            for obj in b.resources.scene['objects']:
-                if str(obj.get('object_id_in_scene')) == str(target_object_id):
-                    root = b.object_ids.get(obj.get('object_name_in_scene'))
-                    if root is not None:
-                        target_bodies.add(int(root))
-                        changed = True
-                        while changed:
-                            changed = False
-                            for body in range(1, m.nbody):
-                                if int(m.body_parentid[body]) in target_bodies and body not in target_bodies:
-                                    target_bodies.add(body); changed = True
-                    break
+        target_geoms, arm_pairs = grasp_contact_geometry(self)
+        target_bodies = {int(m.geom_bodyid[g]) for g in target_geoms}
+        moving |= target_geoms
         pair_key = (held, target, target_object_id, frozenset(target_bodies),
                     frozenset(self.support_geoms), self.allow_gripper_environment_contact,
                     allow_target_contact, gripper_width is not None,
@@ -626,7 +591,6 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
                 mask &= ~((np.isin(aa, list(self.tool_geoms)) & ~robot_z) |
                           (np.isin(zz, list(self.tool_geoms)) & ~robot_a))
             excluded_body_pairs = getattr(self, '_gripper_internal_body_pairs', set())
-            arm_pairs = getattr(self, '_arm_environment_geom_pairs', ())
             candidates = np.flatnonzero(mask)
             if excluded_body_pairs or arm_pairs:
                 candidates = [i for i in candidates
@@ -642,11 +606,14 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
             pairs = []
             for i in candidates:
                 first, second = int(ba[i]), int(bz[i])
-                if ((first in target_bodies and second in target_bodies)
-                        or (first in prefix_matches and second in prefix_matches)
-                        or (allow_target_contact and
-                            (first in target_bodies or second in target_bodies or first in matches or second in matches)
-                            and (first in gripper_bodies or second in gripper_bodies))):
+                if not held and (aa[i] in target_geoms or zz[i] in target_geoms):
+                    # Even a fixed target is checked here against every arm
+                    # link, including links normally exempt at their mounting.
+                    if aa[i] in self.tool_geoms or zz[i] in self.tool_geoms:
+                        continue
+                elif held and ((first in prefix_matches and second in prefix_matches)
+                               or ((first in matches or second in matches)
+                                   and (first in gripper_bodies or second in gripper_bodies))):
                     continue
                 support = bool(payload_a[i] or payload_z[i]) and (aa[i] in self.support_geoms or zz[i] in self.support_geoms)
                 pairs.append((int(aa[i]), int(zz[i]), support))

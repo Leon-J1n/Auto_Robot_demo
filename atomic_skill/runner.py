@@ -217,6 +217,11 @@ class TaskSkillExecutor:
                     if resolved.get('visual_estimate', {}).get('grasp_type') == 'handle':
                         backend.contact_target = resolved['target_name']
                         backend.contact_target_object_id = parameters['target']
+                elif (skill == 'put' and getattr(self.execute_motion, 'plan_gpu_candidate', None)
+                      and self.execute_motion.uses_curobo({'request': request})
+                      and getattr(self.resolver, 'is_visual_place', lambda _: False)(parameters['target'])):
+                    parts, resolved = _planning_prepare(row, adapter.prepare, request, state,
+                        plan_candidate=self.execute_motion.plan_gpu_candidate)
                 else:
                     parts, resolved = _planning_prepare(row, adapter.prepare, request, state)
                 row['target_resolution_timing_s'] = dict(

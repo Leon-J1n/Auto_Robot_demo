@@ -74,7 +74,7 @@ class DemoInteractionMove:
         self.kinematics, self.checker = kinematics, collision_checker
 
     def _resolve_request(self, request, state, *, prefer_direct, closure_request=None,
-                         allow_fixed_orientation=False, deferred_grasp_index=None):
+                         allow_fixed_orientation=False, deferred_grasp_index=None, place_search=None):
         target = request['target']
         hold_orientation = request.get('constraints', {}).get('keep_end_effector_orientation', False)
         if hold_orientation and not allow_fixed_orientation:
@@ -120,7 +120,10 @@ class DemoInteractionMove:
                 return validate_grasp_geometry(self.checker, q, floor,
                     safety_distance=base['constraints']['safety_distance'])
         selection_started = perf_counter()
-        if deferred_grasp_index is not None:
+        if place_search is not None:
+            resolved = self.resolver.select_gpu_place(resolved,
+                lambda point: place_search(base, point, target.get('grasp_index')))
+        elif deferred_grasp_index is not None:
             resolved = self.resolver.select_approach(resolved, self.checker,
                 safety_distance=base['constraints']['safety_distance'], grasp_index=deferred_grasp_index)
         else:

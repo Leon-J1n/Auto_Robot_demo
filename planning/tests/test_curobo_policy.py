@@ -163,12 +163,48 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(result['allowed_arm_environment_names'], ['RobotPedestal'])
 
     def test_pick_only_allows_tool_target(self):
+        for target in ('target', 'payload'):  # Static body and free-joint object.
+            with self.subTest(target=target), scene() as (runtime, checker, g):
+                runtime.contact_target = target
+                checker.allowed_target_names = {target}
+                checker._arm_environment_geom_pairs = frozenset({frozenset((g('base'), g(target)))})
+                policy, _ = freeze_policy(checker, [.4], .003)
+                self.assertIsNone(pair_limit(policy, g('tool'), g(target)))
+                for part in ('arm', 'base'):
+                    self.assertEqual(pair_limit(policy, g(part), g(target)), .003)
+                self.assertEqual(pair_limit(policy, g('tool'), g('table')), .003)
+                self.assertEqual(len(checker._query_cache), 0)
+
+                model = runtime.model
+                body = runtime.object_ids[target]
+                for part in ('tool', 'arm', 'base'):
+                    center = runtime.data.geom_xpos[g(part)].copy()
+                    if model.body_jntnum[body]:
+                        address = model.jnt_qposadr[model.body_jntadr[body]]
+                        runtime.data.qpos[address:address + 3] = center
+                    else:
+                        model.body_pos[body] = center
+                        checker._query_cache.clear()
+                    result = checker.check([.4], safety_distance=.003)
+                    contacts = {frozenset((c['geom1'], c['geom2'])) for c in result.contacts}
+                    pair = frozenset((checker.body_names[model.geom_bodyid[g(part)]], target))
+                    self.assertEqual(pair in contacts, part != 'tool')
+
+    def test_pick_by_id_checks_target_children_and_restores_mounting_exemptions(self):
         with scene() as (runtime, checker, g):
-            runtime.contact_target = 'target'
+            runtime.resources.scene['objects'] = [
+                {'object_id_in_scene': 17, 'object_name_in_scene': 'RobotPedestal'}]
+            checker._arm_environment_geom_pairs = frozenset({frozenset((g('base'), g('pedestal_child')))})
+            runtime.contact_target_object_id = 17
             policy, _ = freeze_policy(checker, [.4], .003)
-            self.assertIsNone(pair_limit(policy, g('tool'), g('target')))
-            self.assertEqual(pair_limit(policy, g('arm'), g('target')), .003)
-            self.assertEqual(len(checker._query_cache), 0)
+            for target in ('pedestal', 'pedestal_child'):
+                self.assertIsNone(pair_limit(policy, g('tool'), g(target)))
+                self.assertEqual(pair_limit(policy, g('arm'), g(target)), .003)
+                self.assertEqual(pair_limit(policy, g('base'), g(target)), .003)
+            runtime.contact_target_object_id = None
+            policy, _ = freeze_policy(checker, [.4], .003)
+            self.assertEqual(pair_limit(policy, g('tool'), g('pedestal_child')), .003)
+            self.assertIsNone(pair_limit(policy, g('base'), g('pedestal_child')))
 
     def test_held_object_does_not_exempt_environment_or_arm(self):
         with scene() as (runtime, checker, g):
@@ -257,6 +293,8 @@ class PolicyTests(unittest.TestCase):
                 expected = runtime.data.site_xpos[0]
                 actual = np.asarray(converted['base_world']) @ fk['curobo_tcp']
                 np.testing.assert_allclose(actual[:3, 3], expected, atol=1e-9)
+                np.testing.assert_allclose(actual[:3, :3], runtime.data.site_xmat[0].reshape(3, 3),
+                                           atol=1e-9, rtol=0.)
             runtime.data.qpos[:] = qpos
             self.assertTrue(converted['payload_bodies'])
             self.assertNotIn(f'runtime_obstacle_{g("payload")}', converted['world_geoms'])

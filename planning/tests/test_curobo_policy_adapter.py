@@ -52,6 +52,33 @@ class PolicyAdapterTests(unittest.TestCase):
         self.assertIn('worker did not verify', result['error']['error_message'])
         self.checker.check_path.assert_not_called()
 
+    def test_prepared_motion_is_one_use_and_bound_to_request_and_world(self):
+        runtime = Mock()
+        runtime.joint_names = list("abcdef")
+        runtime.joint_limits = [[-2., 2.]] * 6
+        runtime.get_joint_positions.return_value = [0.] * 6
+        runtime.get_end_effector_pose.return_value = {'position': np.zeros(3), 'rotation_matrix': np.eye(3)}
+        runtime.execute_trajectory.return_value = {}
+        self.planner.robot_runtime = runtime
+        self.client.plan.return_value.update(joint_names=runtime.joint_names, diagnostics={
+            'gpu_collision_validation': {'samples': 5},
+            'curobo': {'current_tool_pose': [0, 0, 0, 1, 0, 0, 0], 'base_world': np.eye(4)}})
+        frozen = self.planner.scene['_runtime_collision']
+        with patch('collision.planning_policy.planning_signature', side_effect=lambda *_: frozen['state_signature']):
+            for change in ('none', 'world', 'target'):
+                self.client.plan.reset_mock()
+                self.assertTrue(self.planner.plan_for_execution(self.request)['success'])
+                other = deepcopy(self.request)
+                if change == 'world':
+                    frozen['state_signature'] = 'after_update'
+                elif change == 'target':
+                    other['target']['joint_positions'][0] += .001
+                moved = self.planner.execute(other)
+                self.assertTrue(moved['success'], moved['error'])
+                self.assertEqual(self.client.plan.call_count, 1 if change == 'none' else 2)
+                self.assertTrue(self.planner.execute(other)['success'])
+                self.assertEqual(self.client.plan.call_count, 2 if change == 'none' else 3)
+
     def test_target_scope_restores_after_worker_failure(self):
         self.client.plan.side_effect = RuntimeError('worker failure')
         result = self.planner.plan({**self.request, 'target_body_name': 'selected'})

@@ -121,7 +121,7 @@ class PolicyCollisionChecker(CollisionChecker):
             raise ValueError('Host policy snapshots currently describe exactly one planning environment')
         params = kinematics.config.kinematics_config
         inverse = {index: name for name, index in params.link_name_to_idx_map.items()}
-        sphere_geometries = [converted['geometry_links'][inverse[index]]
+        sphere_geometries = converted.get('sphere_geometry_ids') or [converted['geometry_links'][inverse[index]]
                              for index in params.link_sphere_idx_map.cpu().tolist()]
         tables = getattr(self, 'tables', {})
         bounds = getattr(self, 'bounds', {})

@@ -59,19 +59,19 @@ tool={'object_id': 3, 'link': '实际工具link',
 
 `demo/run_demo.py` 延迟创建并复用显式选择的 `CuroboPlanner`，读取执行后端当前关节、夹爪、机构和物体状态，规划后调用原 `execute_trajectory()`。直接路径碰撞时也可经 `CollisionFreePlanner` 调用 cuRobo。cuRobo worker 在 GPU 上验收最终参考轨迹，宿主核对实时状态签名，不再重复几何终验或重新拟合轨迹。
 
-GPU worker 支持手动管理的本地 daemon：POSIX 使用 Unix socket，Windows 使用带随机口令校验的本机 TCP 连接（仅监听 127.0.0.1，端口由系统分配）。Windows 的 `.cache/curobo/worker.sock` 是连接记录文件，不是 Unix socket。先执行 `python -m libraries.curobo.daemon start`，再从多个独立的 `python -m demo.run_demo --gpu` 进程运行任务；这些进程会复用同一个 worker。未启动 daemon 时，`run_demo` 自动退回临时 worker，因此行为仍与原来一致，只是每次运行都会冷启动。任务仍向 worker 发送完整运行时场景；可复用时更新已有 planner，机器人模型或规划配置变化时由 worker 重建 planner。结束后执行 `python -m libraries.curobo.daemon stop` 释放 CUDA context 和显存。
+GPU worker 支持手动管理的本地 daemon：POSIX 使用 Unix socket，Windows 使用带随机口令校验的本机 TCP 连接（仅监听 127.0.0.1，端口由系统分配）。Windows 的 `.cache/curobo/worker.sock` 是连接记录文件，不是 Unix socket。先执行 `python -m libraries.curobo.daemon start`，再从多个独立的 `python -m demo.run_demo --gpu` 进程运行任务；这些进程会复用同一个 worker。显式传入 `--gpu` 时，如 daemon 未启动，控制端为本次任务创建临时 GPU worker。实时场景首次向 worker 全量同步，后续按版本发送变化；worker 丢失基线时自动补发全量场景。障碍物位姿变化时更新已有 planner 的世界模型，碰撞容量不足或机器人模型、规划配置不兼容时才重建对应 planner。结束后执行 `python -m libraries.curobo.daemon stop` 释放 CUDA context 和显存。
 
 也可以用运行模式命令控制桥接层或其他未携带命令行参数的任务入口：
 
 ```bash
-python -m libraries.curobo.mode gpu     # 写入 GPU 默认模式并自动启动/复用 worker
-python -m libraries.curobo.mode cpu     # 写入 CPU 默认模式并关闭 worker、释放 CUDA context
+python -m libraries.curobo.mode gpu     # 启动或复用 worker，新任务默认走 GPU
+python -m libraries.curobo.mode cpu     # 关闭 worker，新任务默认走 CPU
 python -m libraries.curobo.mode status
 ```
 
 本机 Windows 首次场景初始化曾超过默认 60 s；可在 `.cache/curobo/runtime.json` 中设置 `initialization_timeout: 180`、`request_timeout: 180`，然后重启 daemon。请求内更短的 `constraints.timeout` 仍优先，`planning_time` 求解限制不变。常驻连接超时会报告实际阶段；不要把 daemon 已启动理解为任意场景已完成预热。
 
-模式保存在 `.cache/curobo/mode.json`。`demo.run_demo` 未指定 `--gpu` 或 `--cpu` 时读取该模式；显式传入命令行参数仍只对当前任务生效。
+前端和 `demo.run_demo` 在每次任务开始时选择自动规划后端。cuRobo daemon 能连接时选 GPU，未启动或连接记录失效时选 CPU。`mode status` 使用相同的探测。显式传入 `--gpu` 或 `--cpu` 可覆盖本次选择。
 
 GPU 直线路径逐点以上一路点关节解和附近扰动求多种子 IK，优先采用满足 `max_joint_step`（默认 0.4 rad）的近邻候选。若时间参数化的整条轨迹未通过 GPU 碰撞／关节约束或 TCP 直线校验，会回溯改选构型（最多校验 32 条完整路径、求解 128 次 IK，受规划时间预算限制）。不使用 TrajOpt。
 
@@ -149,7 +149,7 @@ GPU 测试在隔离工作进程规划六关节测试模型，不向机器人或�
 
 `safety_distance` 通过机器人球半径生效，也会影响未被官方/项目装配例外排除的自碰撞对。本机 scene/1 张开夹爪在额外 3 mm 间距下，夹爪 base 与 coupler 的拟合球会发生内部冲突，官方规划器拒绝；同一完整场景以 0 额外间距可规划并交原执行器完成运动。0 表示保留原始拟合边界，不表示关闭碰撞检查。
 
-`python -m demo.run_demo --commands commands.001.json --gpu` 将自动规划请求交给 cuRobo（joint/pose PTP 和 pose 直线）；不加 `--gpu` 时仍由 CPU direct→RRT 处理。显式 `planning.planner_type` 覆盖自动路由。GPU 直线按距离和 `cartesian_step` 动态选取 IK 路点（至少 2 点，不超过 `trajopt_solver.action_horizon`），依次求解碰撞感知 waypoint IK，选取最靠近上一个关节解的候选；不调用 TrajOpt。相邻关节解以每段起止速度和加速度为零的五次曲线定时，在稠密采样上用当前 cuRobo 世界、自碰撞和豁免规则验证，并检查 TCP 的直线与姿态。速度、加速度、jerk 按机器人限制和请求缩放；离散采样不是数学上的连续碰撞证明。不满足直线/姿态容差、碰撞或关节限制时直接失败，不退回 CPU。当前单次直线最多 `trajopt_solver.action_horizon-1` 个 `cartesian_step`（默认 0.02 m）；长距离请拆成多段。圆弧仍只支持 CPU。
+`python -m demo.run_demo --commands commands.001.json --gpu` 将自动规划请求交给 cuRobo（joint/pose PTP 和 pose 直线）；省略模式参数时根据 daemon 状态选择 cuRobo 或 CPU direct→RRT。显式 `planning.planner_type` 覆盖自动路由。GPU 直线按距离和 `cartesian_step` 动态选取 IK 路点（至少 2 点，不超过 `trajopt_solver.action_horizon`），依次求解碰撞感知 waypoint IK，选取最靠近上一个关节解的候选；不调用 TrajOpt。相邻关节解以每段起止速度和加速度为零的五次曲线定时，在稠密采样上用当前 cuRobo 世界、自碰撞和豁免规则验证，并检查 TCP 的直线与姿态。速度、加速度、jerk 按机器人限制和请求缩放；离散采样不是数学上的连续碰撞证明。不满足直线/姿态容差、碰撞或关节限制时直接失败，不退回 CPU。当前单次直线最多 `trajopt_solver.action_horizon-1` 个 `cartesian_step`（默认 0.02 m）；长距离请拆成多段。圆弧仍只支持 CPU。
 
 GPU 撤退有多个候选距离时，先分批用 cuRobo 检查终点 IK。按请求优先级一次只为一个通过终点筛选的候选生成并求解直线路点，整段未通过才尝试下一个；终点 IK 成功不代表整段可行。诊断字段 `linear_target_batch` 分别记录终点筛选批数、检查的终点数量，以及实际推进的候选和各自的路点 IK 用量。
 
@@ -157,9 +157,9 @@ GPU `approach` 用张开夹爪的快速几何预检选定抓取位姿，只规�
 
 GPU 关节目标先构造受速度、加速度及 jerk 约束的关节直达轨迹，按关节步长采样并用当前 cuRobo 场景与碰撞策略验证；通过则跳过 TrajOpt，GPU 检查失败或采样容量不足时才调用 `plan_cspace`。直达和绕行共用最终轨迹复核。
 
-MuJoCo demo 的 `--gpu` 默认采用 RoboTwin 式固定场景（`--collision-probe` 除外）：首次 GPU 规划固定机器人和夹爪的碰撞模型，环境只保留 `Table` 或 `WorkTable`；后续沿用该模型，只刷新机械臂关节角和 TCP。GPU 仍验证整条轨迹，但不会检查持物、夹爪开度变化或其他场景物体，因此此模式仅用于仿真，不代表真实场景可安全执行。
+前端任务和 MuJoCo demo 的 GPU 规划使用本次任务装配的完整运行时碰撞场景。每次规划读取当前障碍物、夹爪和持物状态。障碍物变化通过 `update_world` 同步。实时代理在同一个 planner 上更新夹爪的实测开合和持物球。抓取成功时记录物体相对夹爪的位姿，搬运期间按该位姿规划，释放后按物体的实际位姿恢复世界障碍物。各动作保留自己的逐几何接触许可与间距阈值。持物默认预留 128 个球，容量不足时扩至下一档 2 的幂，同一 worker 为该机械臂保留扩容结果。
 
-固定场景模式在全局感知前初始化并预热单目标位姿规划和四路批量 IK，不执行预热轨迹。启动阶段的总耗时单独打印为 `timing|curobo_startup_warmup=...`，不计入首条命令的规划时间。CUDA Graph 设置不变。
+daemon 启动时用缓存机器人模型预热正向运动学和单目标 IK。MuJoCo 任务在全局感知前用当前场景和姿态预热单目标 IK 和四路批量 IK。首次需要 TrajOpt 的真实请求会初始化其求解路径，避免预热时复制整条插值轨迹的碰撞球。预热报错时，启动命令报告原因并以非零状态退出。启动阶段的总耗时单独打印为 `timing|curobo_startup_warmup=...`，不计入首条命令的规划时间。CUDA Graph 设置不变。
 
 运行时代理默认关闭 CUDA Graph，使直线与关节直达共用同一个 cuRobo 模型，避免切换目标类型时重新初始化；需要为复杂 `plan_cspace` 单独启用 Graph 时可覆写 `runtime_proxy_cuda_graphs`。
 
@@ -206,7 +206,7 @@ sorting 场景的 `planning_collision_proxy.enabled=true` 使 CPU／GPU 共用�
 变为 42 个代理几何、350 个机器人／持物球和 20 个环境盒。夹爪细机构保留已验证的
 272 个球模板，其他部分简化；未用大盒填掉夹爪空隙或容器内腔。
 
-仅对这类代理的**关节目标**默认启用 `runtime_proxy_cuda_graphs=true`。完整精细
+带刚性挂载的完整实时代理对关节和位姿目标统一使用 `runtime_cuda_graphs`（默认 false），可在同一装配上复用 planner。旧快照和固定场景代理的**关节目标**默认启用 `runtime_proxy_cuda_graphs=true`。完整精细
 运行时模型和 pose 入口仍保留原 `runtime_cuda_graphs=false`。目标类型切换会按实际
 执行模式重建规划器，不复用错误模式的捕获结果。可显式将代理 Graph 开关设为 false。
 
