@@ -131,3 +131,27 @@ Piper 场景统一入口命令：
 
 
 
+
+## 导出任务用时 Excel
+
+前端任务完成后，在控制端仓库根目录运行。导出器使用 Python 3.10 或以上版本的标准库和仓库内的 Excel 模板，不需要启动仿真、GPU worker 或 Codex。
+
+```bash
+python -m demo.tools.export_task_timing
+python -m demo.tools.export_task_timing --task 289 --output task289.xlsx
+```
+
+第一条命令选择最新完成的控制任务，默认保存到该请求的 `output/metrics/`。每个任务独立命名，重新导出同一任务会更新同名表。工作表按端到端、Agent、控制端顺序排列，动作行数随任务变化。执行时间取各子步骤 MuJoCo 的实际轨迹执行时间，规划时间取逐命令的 `planning_preparation_s`，其余时间为动作墙钟时间减去前两项。合计下方列出其余时间的组成。
+
+默认从控制端仓库的上级目录寻找 Brain 任务库、控制工作区与前端用户记录。部署目录不同、前后端不在同一台机器、或有多个任务库时，可指定原始数据目录。例如：
+
+```bash
+python -m demo.tools.export_task_timing --task 289 \
+  --tasks-dir /data/brain --workspaces-dir /data/workspace \
+  --gateway-users /data/frontend/var/gateway_users --output task289.xlsx
+```
+
+- `--tasks-dir` 包含 `agent_tasks.sqlite3` 及各会话的 `traj_playback/`。工具按任务号、会话和请求 ID 对齐记录。
+- `--workspaces-dir` 包含每个请求的 `commands.json` 和 `output/`。只有控制端文件时，用 `python -m demo.tools.export_task_timing --request-dir /data/workspace/请求ID` 生成控制端明细。
+- `--gateway-users` 包含会话消息及 `receipts/` 下的场景提交回执。端到端分段采用消息时间、任务入库时间、控制命令和结果文件、场景和轨迹回执的落盘时间。跨主机需要同步时钟；搬运运行记录请保留文件修改时间，并使用一致的 SQLite 备份。多次下发按顺序合计控制耗时，下发之间的衔接计入 Agent 阶段。
+- 使用配套 Brain 计时版本可记录任务理解、OLS 校验和场景租约。旧记录或缺少前端数据时，未测到的项目显示「未单独计时」，可以确定的合计仍按实测填写。

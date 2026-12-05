@@ -104,7 +104,7 @@ def summary_view(report):
         'collision_model', 'collision_backend', 'collision_engine', 'planning_collision_proxy',
         'trajectory_file', 'blackboard_file', 'final_scene_file', 'final_scene_export_error',
         'trajectory_export_error', 'execution_started', 'no_effect_verified',
-        'state_capture_error', 'global_perception') if key in report}
+        'state_capture_error', 'global_perception', 'planning_backend', 'timing_s') if key in report}
     # Global perception is preceded by an internal, collision-checked home
     # move. Keep its compact audit fields in summary.json without duplicating
     # the full planned trajectory in the top-level report.

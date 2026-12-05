@@ -476,6 +476,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
     from atomic_skill.runner import TaskSkillExecutor
     from demo.interaction.object_library import ObjectLibraryGraspResolver, apply_ols_friction, scene_object_by_id, model_id_for
 
+    run_started = perf_counter()
     task = json.loads(Path(command_file).read_text(encoding='utf-8'))
     from demo.interaction.visual_targets import (
         infer_command_point_types, infer_command_place_cycles, infer_command_place_parameters,
@@ -494,7 +495,8 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
         (Path(command_file).parent / source_scene) if source_scene else None))
     report = {'request_id': task.get('request_id'), 'success': False, 'steps': [],
               'execution_started': False,
-              'collision_policy': 'planning_only'}
+              'collision_policy': 'planning_only', 'planning_backend': 'gpu' if gpu else 'cpu', 'timing_s': {}}
+    timing = report['timing_s']
     if scene_file is None:
         scene_file = task.get('scene_file')
     if scene_file:
@@ -794,7 +796,8 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                 'target': {'type': 'pose', 'frame': 'world', 'position': current_pose['position'].tolist()},
                 'constraints': {'safety_distance': .003},
             })
-            print(f'timing|curobo_startup_warmup={perf_counter() - warmup_started:.3f}s', flush=True)
+            timing['gpu_warmup'] = perf_counter() - warmup_started
+            print(f"timing|curobo_startup_warmup={timing['gpu_warmup']:.3f}s", flush=True)
 
         if callable(prime_perception):
             # A global camera observation is deliberately taken from the
@@ -852,6 +855,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             startup_frames.append(backend.get_state())
             resolver.operation_ids = infer_operation_ids(commands)
             report['global_perception'] = _run_global_perception(resolver, commands, resources)
+        timing['setup_including_perception'] = perf_counter() - run_started
         def write_task_frame(command_id, substep, frame_state):
             nonlocal frame_index
             blackboard.observe(frame_state)
@@ -867,6 +871,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             for frame_state in startup_frames:
                 write_task_frame('setup', 'initial_state', frame_state)
             for index, command in enumerate(commands, 1):
+                command_started = perf_counter()
                 start_command(command['command_id'])
                 active_command = command
                 active_step_logged = False
@@ -923,6 +928,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                             stage = task_executor.stage
                             row.setdefault('success', False)
                             row['error'] = error_from_exception(exc, stage=stage, existing=row.get('error'))
+                            row['wall_s'] = perf_counter() - command_started
                             _write_command_planning_timing(output, index, row)
                             report['steps'].append(row)
                             _write_command_report(output, index, row)
@@ -944,6 +950,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                     row['success'] = True
                     row['status'] = 'success'
                     row['completion'] = 'partial'
+                row['wall_s'] = perf_counter() - command_started
                 _write_command_planning_timing(output, index, row)
                 report['steps'].append(row)
                 _write_command_report(output, index, row)
@@ -973,6 +980,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                        'skill_name': active_command.get('skill_name')}
             row.setdefault('success', False)
             row.setdefault('error', error)
+            row['wall_s'] = perf_counter() - command_started
             _write_command_planning_timing(output, index, row)
             _write_command_report(output, index, row)
             if not any(step.get('command_id') == active_command.get('command_id')
@@ -993,6 +1001,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
         report['error'].update(error_from_exception(
             exc, stage=stage, existing=row.get('error') if row else None))
     finally:
+        export_started = perf_counter()
         try:
             if curobo_action is not None:
                 curobo_action.close()
@@ -1053,6 +1062,8 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             report['allowed_carrying_contacts'] = list(getattr(checker, 'carrying_contact_log', {}).values())
             if 'final_state' in report:
                 _write_json(output / 'snapshots/state.json', report['final_state'])
+            timing['finalize_outputs'] = perf_counter() - export_started
+            timing['control_run'] = perf_counter() - run_started
             _write_json(output / 'summary.json', summary_view(report))
             if (viewer or show_collision_geometry) and backend is not None and getattr(backend, 'viewer', None) is not None:
                 label = 'Suspended' if report.get('status') == 'suspend' else ('Completed' if report.get('success') else 'Failed')
