@@ -46,7 +46,7 @@
       "parameters": {
         "target": 10,
         "relation": "behind",
-        "distance_m": 0.05
+        "distance_m": 0.10
       }
     },
     {
