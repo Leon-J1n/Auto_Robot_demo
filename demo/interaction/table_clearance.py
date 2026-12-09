@@ -1,18 +1,17 @@
 """World-height floor for the articulated gripper, from runtime collision geometry."""
 import mujoco
 import numpy as np
-from atomic_action.manipulation.grasp.action import DEFAULT_OPEN_WIDTH_M
 
-TABLE_FLOOR_OFFSET_M = .017
+from execution.backends.mujoco.gripper_controller import BindingGripperController
 
 
-def set_static_gripper_width(model, data, width=0.):
+def set_static_gripper_width(model, data, width=0., maximum_width=BindingGripperController.maximum_width):
     """Set Robotiq joints and their mimic constraints without physics stepping."""
     master = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT,
                              'robotiq_2f85_right_driver_joint')
     if master < 0:
         raise ValueError('找不到夹爪驱动关节，无法设置静态夹爪开口')
-    data.qpos[model.jnt_qposadr[master]] = np.clip(.8 * (1. - width / .085), 0., .8)
+    data.qpos[model.jnt_qposadr[master]] = np.clip(.8 * (1. - width / maximum_width), 0., .8)
     known = {master}
     # Resolve chains using the runtime's actual mimic coefficients.
     for _ in range(model.neq + 1):
@@ -42,23 +41,24 @@ def validate_grasp_geometry(checker, joints, floor_z, *, safety_distance=.003):
         data = checker._static_grasp_probe = mujoco.MjData(model)
     data.qpos[:] = runtime.data.qpos
     data.qpos[runtime.qpos_indices] = joints
-    set_static_gripper_width(model, data, DEFAULT_OPEN_WIDTH_M)
+    open_width = runtime.gripper_controller.maximum_width
+    set_static_gripper_width(model, data, open_width, maximum_width=open_width)
     mujoco.mj_kinematics(model, data)
-    floor_limit = float(floor_z) + TABLE_FLOOR_OFFSET_M
+    floor_limit = float(floor_z) + safety_distance
     clearance = gripper_clearance(SimpleNamespace(model=model, data=data), floor_limit)
     clearance.update(table_height_m=float(floor_z), table_floor_z_m=floor_limit,
-                     table_floor_offset_m=TABLE_FLOOR_OFFSET_M,
-                     gripper_configuration='preclosure_open', open_width_m=DEFAULT_OPEN_WIDTH_M)
+                     table_floor_offset_m=safety_distance,
+                     gripper_configuration='preclosure_open', open_width_m=open_width)
     if not clearance['success']:
         message = (f"闭爪前张开构型 {clearance['lowest_link']} 最低点 "
                    f"{clearance['gripper_lowest_z_m']:.6f} m 未高于桌面底限 "
-                   f"{floor_limit:.6f} m（实际桌面上方 {TABLE_FLOOR_OFFSET_M * 1000:g} mm），"
+                   f"{floor_limit:.6f} m（桌面参考高度上方 {safety_distance * 1000:g} mm），"
                    f"净空 {clearance['clearance_m'] * 1000:.3f} mm")
         return {'success': False, 'reason': 'grasp_below_table_floor',
                 'table_clearance': clearance, 'error': {
                     'error_code': 'GRASP_BELOW_TABLE_FLOOR', 'error_message': message,
                     'details': clearance}}
-    hit = checker.check(joints, safety_distance=safety_distance, gripper_width=DEFAULT_OPEN_WIDTH_M)
+    hit = checker.check(joints, safety_distance=safety_distance, gripper_width=open_width)
     return {'success': not hit.in_collision,
             'reason': 'grasp_geometry_collision' if hit.in_collision else 'static_geometry_valid',
             'contacts': list(hit.contacts), 'table_clearance': clearance,

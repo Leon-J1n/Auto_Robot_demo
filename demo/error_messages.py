@@ -55,6 +55,8 @@ def user_error(error, *, target_name=None, fallback='操作未能完成，请检
     if code == 'GRIPPER_OPENING_TIMEOUT' or (
             not code and error.get('error_message') == 'Gripper opening timed out'):
         return '夹爪操作', '夹爪张开超时，请检查夹爪是否受阻或设备状态。'
+    if code == 'GRASP_LOCALIZATION_FAILED':
+        return '抓取定位', error.get('error_message') or f'无法确认 {target} 的抓取点。'
     if code == 'PLACEMENT_REGION_UNOBSERVED':
         return '区域不可见', f'无法观察到 {target} 的指定放置区域，请调整视角或移开遮挡物。'
     if code in {'GRASP_FAILED', 'GRASP_NOT_CONFIRMED', 'CONTACT_LOST'}:
@@ -184,7 +186,7 @@ _ERROR_CATEGORY_BY_CODE = {
     'INSUFFICIENT_POINTS': '观测与感知', 'PROJECTION_FAILED': '观测与感知',
     'ORIENTATION_ESTIMATION_FAILED': '观测与感知', 'POSE_ESTIMATION_FAILED': '观测与感知',
     'GRASP_POSE_PREDICTION_FAILED': '观测与感知', 'LOW_CONFIDENCE': '观测与感知',
-    'LOCALIZATION_TIMEOUT': '观测与感知', 'VLM_DEPTH_INVALID': '观测与感知',
+    'GRASP_LOCALIZATION_FAILED': '观测与感知', 'LOCALIZATION_TIMEOUT': '观测与感知', 'VLM_DEPTH_INVALID': '观测与感知',
     'HANDLE_POSE_ESTIMATION_FAILED': '观测与感知', 'PLACEMENT_PERCEPTION_FAILED': '观测与感知',
     'AABB_FACE_AMBIGUOUS': '观测与感知',
     # Target parsing and pose construction.

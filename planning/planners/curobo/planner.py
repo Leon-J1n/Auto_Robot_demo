@@ -219,6 +219,9 @@ class CuroboPlanner:
                 timing['host_collision_validation']=time.perf_counter()-check_started
                 if checked.in_collision:
                     raise ValueError(f'Host collision validation rejected trajectory: {checked.contacts}')
+            validate_lift = getattr(self.collision_checker, 'validate_lift_path', None)
+            if callable(validate_lift) and normalized['constraints']['avoid_collision']:
+                validate_lift(trajectory, normalized)
             if execute:
                 stage='validation'
                 import numpy as np

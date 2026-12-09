@@ -266,6 +266,65 @@ class ProxyGeometryTests(unittest.TestCase):
                 corner=np.asarray(source['matrix'])[:3,3]+np.asarray(source['size'])*signs
                 self.assertTrue(np.all(np.abs(corner-center) <= np.asarray(proxy['size'])+1.e-12))
 
+    def test_unnamed_world_obstacle_preserves_clearance_and_source_coverage(self):
+        from scipy.spatial.transform import Rotation
+
+        arm = geometry(0, 1, robot=True)
+        solids = []
+        rotation = Rotation.from_euler('z', .57).as_matrix()
+        for ident, y in enumerate((-.06, .06), 1):
+            solid = geometry(ident, 2, size=(.15, .008, .012), name='fixture')
+            pose = np.eye(4)
+            pose[:3, :3] = rotation
+            pose[:3, 3] = rotation @ [0., y, 0.]
+            solid['matrix'] = pose.tolist()
+            solids.append(solid)
+        raw = snapshot([arm, *solids])
+        template = simplify_snapshot(raw)
+        boxes = [box for box in template['geometries'] if not box['robot']]
+        self.assertEqual(sorted(box['source_geoms'] for box in boxes), [[1], [2]])
+        for box in boxes:
+            local = np.array(box['local_matrix'])
+            half = np.array(box['size'])
+            solid = solids[box['source_geoms'][0] - 1]
+            corners = np.array(list(product((-1, 1), repeat=3))) * solid['size']
+            transform = np.linalg.solve(local, solid['matrix'])
+            self.assertTrue(np.all(np.abs(corners @ transform[:3, :3].T + transform[:3, 3]) <= half))
+            self.assertAlmostEqual(float(half.prod()), float(np.prod(solid['size'])), places=8)
+            self.assertTrue(np.any(np.abs(local[:3, 3] @ local[:3, :3]) > half))
+
+        moved = deepcopy(raw)
+        mount = np.eye(4)
+        mount[:3, :3] = Rotation.from_euler('xy', [.4, -.2]).as_matrix()
+        mount[:3, 3] = [1., .2, .3]
+        moved['body_world']['2'] = mount.tolist()
+        for geom in moved['geometries'][1:]:
+            geom['matrix'] = (mount @ geom['matrix']).tolist()
+        refreshed = simplify_snapshot(moved, geometry_template=template)['geometries'][1:]
+        for old, new in zip(boxes, refreshed):
+            np.testing.assert_allclose(new['matrix'], mount @ np.array(old['local_matrix']))
+
+    def test_many_world_parts_are_all_covered_within_each_policy_group_budget(self):
+        from collision.environment_boxes import MAX_BOXES_PER_GROUP
+
+        arm = geometry(0, 1, robot=True)
+        parts = [geometry(i + 1, 2, size=(.01, .01, .01),
+                          center=(i * .04, .1 * (i % 2), .06 * (i % 3))) for i in range(60)]
+        result = simplify_snapshot(snapshot([arm, *parts], overrides=[[0, 1, .009]]))
+        boxes = result['geometries'][1:]
+        special = next(box for box in boxes if 1 in box['source_geoms'])
+        self.assertEqual(special['source_geoms'], [1])
+        self.assertEqual(result['policy']['distance_overrides'], [[0, special['id'], .009]])
+        self.assertGreater(len(boxes), 2)
+        self.assertLessEqual(len(boxes) - 1, MAX_BOXES_PER_GROUP)
+        self.assertEqual(sorted(i for box in boxes for i in box['source_geoms']), list(range(1, 61)))
+        for box in boxes:
+            local = np.asarray(box['local_matrix'])
+            for i in box['source_geoms']:
+                corners = np.array(list(product((-1, 1), repeat=3))) * parts[i - 1]['size']
+                corners += np.asarray(parts[i - 1]['matrix'])[:3, 3]
+                self.assertTrue(np.all(np.abs((corners - local[:3, 3]) @ local[:3, :3]) <= box['size']))
+
     def test_unknown_geometry_fails_instead_of_omitting_it(self):
         with self.assertRaisesRegex(ValueError,'No conservative'):
             simplify_snapshot(snapshot([geometry(0,1,robot=True,kind='plane')]))
@@ -359,6 +418,25 @@ class ProxyQueryTests(unittest.TestCase):
         self.allow = True
         self.checker.allowed_target_names = {'obstacle'}
         self.assertFalse(self.proxy.check(zero, safety_distance=.003).in_collision)
+
+    def test_grasp_pose_rejects_proxy_gap_and_accepts_shallower_pose(self):
+        self.checker.tool_geoms = {0}
+        self.runtime.model.body_pos[-1] = [1.104, 0., 0.]
+        original = self.raw
+        def enlarged(*args, **kwargs):
+            snapshot = original(*args, **kwargs)
+            snapshot['geometries'][0]['size'][0] += .003
+            return snapshot
+        self.raw = enlarged
+        delta = np.eye(4)
+        def check(environment):
+            return self.proxy.check_gripper_world(self.runtime.data, delta, environment, .003)
+        hit = check({1})
+        self.assertTrue(hit.in_collision)
+        self.assertAlmostEqual(hit.contacts[0]['distance'], .001)
+        self.assertFalse(check(set()).in_collision)
+        delta[0, 3] = -.005
+        self.assertFalse(check({1}).in_collision)
 
     def test_three_mm_boundary_and_rotated_box(self):
         self.runtime.model.body_pos[-1]=[1.103,0,0]
@@ -468,13 +546,76 @@ class ProxyQueryTests(unittest.TestCase):
     def test_lift_bounds_are_measured_on_proxy_and_do_not_follow_motion(self):
         self.runtime.model.body_pos[-1]=[1.08,0,0]
         self.checker._lift_clearance_pairs={frozenset((0,1)):.001}
-        self.proxy.capture_lift_clearance(.003)
+        self.proxy.capture_lift_clearance(.003, {0})
         self.assertTrue(self.proxy.lift_bounds)
         self.assertFalse(self.proxy.check(np.zeros(6),safety_distance=.003).in_collision)
         self.runtime.model.body_pos[-1,0]-=.001
         self.assertTrue(self.proxy.check(np.zeros(6),safety_distance=.003).in_collision)
         self.runtime.model.body_pos[-1,0]+=.01
         self.assertFalse(self.proxy.check(np.zeros(6),safety_distance=.003).in_collision)
+
+    def test_proxy_only_lift_gap_obeys_ordered_path_and_restores_margin(self):
+        from collision.lift_clearance import validate_lift_path
+        from demo.collision.grasp_collision import GraspCollisionChecker
+        from planning.common.errors import CollisionPlanningError
+
+        # The source sphere is 5 mm clear but the planning envelope extends
+        # another 3 mm. Rotate the offset tool toward or away from the box.
+        self.runtime.model.body_pos[-1] = [1., -.105, 0.]
+        original = self.raw
+        def enlarged(*args, **kwargs):
+            result = original(*args, **kwargs)
+            result['geometries'][0]['size'][0] += .003
+            return result
+        self.raw = enlarged
+        self.checker._lift_clearance_pairs = {}
+        self.checker.support_geoms = set()
+        self.checker.geom_names = ['tool', 'box']
+        self.checker._position_probe = lambda data, q: GraspCollisionChecker._position_probe(
+            self.checker, data, q)
+        request = {'constraints': {'safety_distance': .003}}
+        def check(*angles):
+            points = np.zeros((len(angles), 6))
+            points[:, 0] = angles
+            validate_lift_path(self.checker, {'waypoints': points}, request)
+
+        for start_y in [-.105, -.101]:  # positive gap, then penetrating proxy
+            with self.subTest(start_y=start_y):
+                self.runtime.model.body_pos[-1, 1] = start_y
+                self.proxy.capture_lift_clearance(.003, set())
+                self.assertFalse(self.proxy.lift_bounds)
+                self.proxy.capture_lift_clearance(.003, {0})
+                self.assertEqual(len(self.proxy.lift_bounds), 1)
+                policy = self.proxy.export_runtime(request['constraints'])['policy']
+                self.assertAlmostEqual(policy['distance_overrides'][0][2], abs(start_y) - .103001)
+                if start_y == -.101:
+                    self.checker._lift_clearance_pairs = {frozenset((0, 1)): .001}
+                check(0., .0004, .007, .0065)
+                for path in [(0., -.0001), (0., .0004, .0002), (0., .007, .0008)]:
+                    with self.assertRaises(CollisionPlanningError):
+                        check(*path)
+        self.proxy.lift_bounds.clear()
+        self.checker._lift_clearance_pairs.clear()
+        self.assertFalse(self.proxy.export_runtime(request['constraints'])['policy']['distance_overrides'])
+
+    def test_source_lift_progress_rejects_renewed_penetration(self):
+        from demo.collision.grasp_collision import GraspCollisionChecker
+        from planning.common.errors import CollisionPlanningError
+
+        self.runtime.model.body_pos[-1] = [1., -.098, 0.]
+        self.checker.planning_proxy = None
+        self.checker.support_geoms = set()
+        self.checker.geom_names = ['tool', 'box']
+        self.checker._position_probe = lambda data, q: GraspCollisionChecker._position_probe(
+            self.checker, data, q)
+        self.checker._lift_clearance_pairs = {frozenset((0, 1)): -.002}
+        request = {'constraints': {'safety_distance': .003}}
+        points = np.zeros((4, 6))
+        points[:, 0] = [0., .001, .0025, .006]
+        GraspCollisionChecker.validate_lift_path(self.checker, {'waypoints': points}, request)
+        points[-1, 0] = .0015
+        with self.assertRaisesRegex(CollisionPlanningError, 'source'):
+            GraspCollisionChecker.validate_lift_path(self.checker, {'waypoints': points}, request)
 
     def test_contact_allowance_reuses_shapes_but_refreshes_policy(self):
         self.proxy.check(np.zeros(6), safety_distance=.003)
@@ -505,7 +646,7 @@ class ProxyQueryTests(unittest.TestCase):
     def test_lift_threshold_updates_reuse_geometry_and_match_fresh_build(self):
         self.runtime.model.body_pos[-1] = [1.08, 0, 0]
         self.checker._lift_clearance_pairs = {frozenset((0, 1)): .001}
-        self.proxy.capture_lift_clearance(.003)
+        self.proxy.capture_lift_clearance(.003, {0})
         builds = self.proxy.stats['builds']
         spheres = self.proxy.spheres
         result = self.proxy.check(np.zeros(6), safety_distance=.003)

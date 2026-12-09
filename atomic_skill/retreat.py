@@ -1,10 +1,14 @@
 """Task-level retreat skill with the same pose-search contract as approach."""
+from time import perf_counter
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from atomic_action.motion.common.interaction import planning_failed_without_motion
-from planning import candidate_pose, run_candidate_search, search_distances
-from atomic_skill.pose_precheck import ordered_distances
+from atomic_action.motion.common.interaction import planning_failed_without_motion, pose_request
+from atomic_action.motion.common.utils.validation import validate_move_request
+from demo.interaction.command_converter import _deep_merge
+from planning import candidate_pose, search_distances
+from atomic_skill.pose_precheck import ordered_distances, permits_detour
 
 
 class RetreatSkill:
@@ -72,6 +76,7 @@ class RetreatSkill:
         return fail(code, message) if callable(fail) else False
 
     def execute(self, params=None, *, release_first=False):
+        started = perf_counter()
         e = self.executor
         params = e.params if params is None else params
         if not isinstance(params, dict):
@@ -118,48 +123,86 @@ class RetreatSkill:
                           [np.zeros((1, 3)), np.ones((1, 1))]]), axis, distance
             )
 
-        override = {
-            "motion": {"path_type": "linear", "path_constraint": "hard"},
-            "planning": {"mode": "direct", "allow_replan": False},
-            "constraints": {"safety_distance": 0.003, "keep_end_effector_orientation": True},
-            "strategy_params": {"max_joint_step": 0.8, "linear_ik_backtrack_budget": 6},
-        }
+        base = _deep_merge(e.resources.scene.get('move_defaults', {}),
+                           e.params.get('move_request', params.get('request', {})))
+        specified_clearance = base.get('constraints', {}).get('safety_distance')
+        base['target'] = pose_request(transform_for(minimum))
+        try:
+            base = validate_move_request(base)
+        except ValueError as exc:
+            return self._fail('INVALID_RETREAT_REQUEST', str(exc))
+        clearance = max(.003, base['constraints']['safety_distance']) if specified_clearance is not None else .003
+        deadline = started + base['constraints']['timeout']
+        before_search = getattr(e.backend, 'physics_steps', 0)
         distances = list(search_distances(params, minimum=minimum, maximum=maximum, step=step, label='retreat'))
+        preferred = params.get('_preferred_distance_m')
+        if preferred is not None:
+            distances.sort(key=lambda distance: abs(distance - preferred) >= 1e-8)
         supports_batch = getattr(getattr(e, 'execute_motion', None), 'uses_curobo', None)
-        if len(distances) > 1 and callable(supports_batch) and supports_batch(e.params):
-            preferred = params.get('_preferred_distance_m')
-            if preferred is not None:
-                match = next((distance for distance in distances if abs(distance - preferred) < 1e-8), None)
-                if match is not None:
-                    distances.remove(match)
-                    distances.insert(0, match)
-            origin = transform_for(distances[0])[:3, 3]
-            override['strategy_params']['linear_target_offsets_world'] = [
-                (transform_for(distance)[:3, 3] - origin).tolist() for distance in distances[1:]]
-            moved = e._move('retreat_batch', position=origin, rotation=rotation,
-                            linear=True, contact=True, override=override)
-            if moved:
-                diagnostics = e.phases[-1]['trajectory']['diagnostics']
-                e.successful_distance_m = float(distances[diagnostics['linear_target_batch']['selected_index']])
-            return moved
+        batch = len(distances) > 1 and callable(supports_batch) and supports_batch(e.params)
 
-        def attempt(distance):
-            candidate_transform = transform_for(distance)
-            before = e.backend.physics_steps
-            moved = e._move(
-                f"retreat_{int(round(float(distance) * 1000))}mm",
-                position=candidate_transform[:3, 3], rotation=rotation,
-                linear=True, contact=True,
-                override=override)
-            if moved:
-                e.successful_distance_m = float(distance)
-                return True
-            failed = e.phases[-1]
-            if not planning_failed_without_motion(failed, e.backend, before):
+        def move(candidates, detour):
+            now = perf_counter()
+            remaining = deadline - now
+            planning_remaining = min(remaining, started + base['planning']['planning_time'] - now)
+            if planning_remaining < .1:
+                self._fail('PLANNING_TIMEOUT', 'Retreat exhausted its shared search timeout')
+                e.phases[-1]['error'].update(failed_stage='planning', recoverable=False)
                 return False
-            return None
-        return run_candidate_search(
-            ordered_distances(e,
-                distances,
-                transform_for, preferred=params.get('_preferred_distance_m')),
-            attempt)
+            transforms = [transform_for(distance) for distance in candidates]
+            origin = transforms[0][:3, 3]
+            if detour:
+                strategy = ({'pose_target_candidates_world': [pose_request(t) for t in transforms[1:]]}
+                            if len(candidates) > 1 else {})
+                batch_key = 'pose_target_batch'
+            else:
+                strategy = {'linear_ik_backtrack_budget': 6}
+                if len(candidates) > 1:
+                    strategy['linear_target_offsets_world'] = [(t[:3, 3] - origin).tolist() for t in transforms[1:]]
+                batch_key = 'linear_target_batch'
+            override = {
+                'motion': {'phase': 'retreat', 'path_type': 'joint' if detour else 'linear',
+                           'path_constraint': 'soft' if detour else 'hard'},
+                'planning': {'mode': 'collision_free' if detour else 'direct', 'allow_replan': detour,
+                             'planning_time': planning_remaining},
+                'constraints': {'safety_distance': clearance,
+                                'timeout': remaining, 'keep_end_effector_orientation': not detour},
+                'strategy_params': strategy,
+            }
+            label = 'batch' if len(candidates) > 1 else f'{round(candidates[0] * 1000)}mm'
+            name = f"retreat_{'detour_' if detour else ''}{label}"
+            # A free-space detour cannot inherit the straight withdrawal's
+            # allowance for gripper contact with the environment.
+            checker = e.checker
+            previous_allowance = getattr(checker, 'allow_gripper_environment_contact', None)
+            try:
+                if detour and previous_allowance is not None:
+                    checker.allow_gripper_environment_contact = False
+                moved = e._move(name, position=origin, rotation=rotation, linear=not detour,
+                                contact=not detour, override=override)
+            finally:
+                if detour and previous_allowance is not None:
+                    checker.allow_gripper_environment_contact = previous_allowance
+            if moved:
+                selected = 0
+                if len(candidates) > 1:
+                    selected = e.phases[-1]['trajectory']['diagnostics'][batch_key]['selected_index']
+                e.successful_distance_m = float(candidates[selected])
+                return True
+            if planning_failed_without_motion(e.phases[-1], e.backend, before_search):
+                return None
+            return False
+
+        allow_detour = permits_detour(base, params)
+        for detour in ([False, True] if allow_detour else [False]):
+            # Relative pull/push converts grasp-frame targets to TCP poses individually.
+            if batch and (not detour or getattr(e, 'batch_world_approach', False)):
+                result = move(distances, detour)
+                if result is not None:
+                    return result
+            else:
+                for distance in ordered_distances(e, distances, transform_for, preferred=preferred):
+                    result = move([distance], detour)
+                    if result is not None:
+                        return result
+        return False

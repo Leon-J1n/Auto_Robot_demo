@@ -247,8 +247,71 @@ class SearchBudgetTests(unittest.TestCase):
         executor = self.executor(failed)
         with patch('atomic_skill.approach.perf_counter', side_effect=lambda: self.now):
             executor.run('approach', self.params())
-        self.assertEqual(len(calls), 4)
-        self.assertAlmostEqual(calls[-1]['constraints']['timeout'], 1.4)
+        self.assertEqual([req['planning']['mode'] for req in calls],
+                         ['direct'] * 3 + ['collision_free'] * 4)
+        self.assertAlmostEqual(calls[-1]['constraints']['timeout'], .8)
+
+    def test_later_direct_candidate_preempts_detours_for_both_skills(self):
+        for skill in ('approach', 'retreat'):
+            calls = []
+            def move(request):
+                calls.append(request)
+                return {'success': len(calls) == 2, 'error': {'failed_stage': 'planning'}}
+            executor = self.executor(move)
+            executor.backend.get_end_effector_pose = lambda: {
+                'position': np.zeros(3), 'rotation_matrix': np.eye(3)}
+            result = executor.run(skill, self.params())
+            self.assertTrue(result['success'])
+            self.assertEqual([r['planning']['mode'] for r in calls], ['direct', 'direct'])
+
+    def test_retreat_batch_fallback_uses_residual_budget_and_restores_contact_policy(self):
+        calls = []
+        def move(request):
+            calls.append((request, executor.checker.allow_gripper_environment_contact))
+            self.now += .4
+            if len(calls) == 1:
+                return {'success': False, 'error': {'failed_stage': 'planning'}}
+            return {'success': True, 'trajectory': {'diagnostics': {'pose_target_batch': {'selected_index': 1}}}}
+        move.uses_curobo = lambda _: True
+        executor = self.executor(move)
+        executor.checker = SimpleNamespace(allow_gripper_environment_contact=True)
+        executor.backend.get_end_effector_pose = lambda: {
+            'position': np.zeros(3), 'rotation_matrix': np.eye(3)}
+        with patch('atomic_skill.retreat.perf_counter', side_effect=lambda: self.now):
+            result = executor.run('retreat', self.params())
+        self.assertTrue(result['success'])
+        self.assertAlmostEqual(result['successful_distance_m'], .095)
+        (direct, contact), (detour, free_contact) = calls
+        self.assertTrue(contact)
+        self.assertFalse(free_contact)
+        self.assertTrue(executor.checker.allow_gripper_environment_contact)
+        self.assertEqual(direct['motion']['path_type'], 'linear')
+        self.assertEqual(detour['motion']['path_type'], 'joint')
+        self.assertEqual(detour['planning']['mode'], 'collision_free')
+        self.assertAlmostEqual(detour['constraints']['timeout'], 59.6)
+        self.assertAlmostEqual(detour['planning']['planning_time'], 9.6)
+        self.assertEqual(direct['target'], detour['target'])
+        self.assertEqual(len(detour['strategy_params']['pose_target_candidates_world']), 2)
+
+    def test_retreat_cannot_detour_after_motion_or_if_direct_only(self):
+        for motion in (False, True):
+            def move(request):
+                if motion:
+                    executor.backend.physics_steps += 1
+                return {'success': False, 'error': {'failed_stage': 'planning'}}
+            callback = Mock(side_effect=move)
+            callback.uses_curobo = lambda _: False
+            executor = self.executor(callback)
+            executor.backend.get_end_effector_pose = lambda: {
+                'position': np.zeros(3), 'rotation_matrix': np.eye(3)}
+            params = self.params()
+            if not motion:
+                params['request'] = {'motion': {'path_constraint': 'hard'}}
+            result = executor.run('retreat', params)
+            self.assertFalse(result['success'])
+            self.assertEqual(callback.call_count, 1 if motion else 3)
+            self.assertTrue(all(c.args[0]['planning']['mode'] == 'direct'
+                                for c in callback.call_args_list))
 
     def test_terminal_failure_does_not_try_next_distance_or_fallback(self):
         failed = Mock(return_value={'success': False, 'error': {

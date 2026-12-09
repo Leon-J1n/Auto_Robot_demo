@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from copy import deepcopy
 from typing import Any, Dict, Mapping
 from kinematics.core.registry import get_registry
+from execution.config import DEFAULT_MAX_JOINT_STEP_RAD, cartesian_tolerances
 
 
 class MoveValidationError(ValueError):
@@ -72,8 +74,6 @@ def validate_move_request(
         from execution.config import load_global_config
         for key, value in load_global_config()['motion'].items():
             normalized['constraints'].setdefault(key, value)
-    normalized["constraints"].setdefault("position_tolerance", 0.005)
-    normalized["constraints"].setdefault("orientation_tolerance", 2.0)
     normalized["constraints"].setdefault("keep_end_effector_orientation", False)
     normalized["constraints"].setdefault("timeout", 60.0)
     phase_buffers = {"transit": 0.05, "approach": 0.02, "retreat": 0.02, "contact": 0.005}
@@ -104,8 +104,15 @@ def validate_move_request(
         raise MoveValidationError("constraints.keep_end_effector_orientation must be boolean.")
     for key in ("velocity_scale", "acceleration_scale"):
         _number_range(normalized["constraints"], key, 0.01, 1.0)
-    _number_range(normalized["constraints"], "position_tolerance", 0.0, 0.1)
-    _number_range(normalized["constraints"], "orientation_tolerance", 0.0, 180.0)
+    constraints = normalized["constraints"]
+    if "position_tolerance" in constraints:
+        _number_range(constraints, "position_tolerance", 0.0, 0.1)
+    if "orientation_tolerance" in constraints:
+        _number_range(constraints, "orientation_tolerance", 0.0, 180.0)
+    angle = constraints.get("orientation_tolerance")
+    position, orientation = cartesian_tolerances(
+        constraints.get("position_tolerance"), math.radians(angle) if angle is not None else None)
+    constraints.update(position_tolerance=position, orientation_tolerance=math.degrees(orientation))
     _number_range(normalized["constraints"], "timeout", 0.1, 600.0)
     if "safety_distance" in normalized["constraints"]:
         _number_range(normalized["constraints"], "safety_distance", 0.0, 1.0)
@@ -135,8 +142,8 @@ def validate_move_request(
         raise MoveValidationError(f"strategy_params.ik_method must be one of: {', '.join(sorted(allowed_methods))}.")
     if "cartesian_step" in normalized["strategy_params"]:
         _number_range(normalized["strategy_params"], "cartesian_step", 0.001, 0.1)
-    if "max_joint_step" in normalized["strategy_params"]:
-        _number_range(normalized["strategy_params"], "max_joint_step", 0.001, 1.0)
+    normalized["strategy_params"].setdefault("max_joint_step", DEFAULT_MAX_JOINT_STEP_RAD)
+    _number_range(normalized["strategy_params"], "max_joint_step", 0.001, 10.0)
     if "ik_seed" in normalized["strategy_params"]:
         seed = normalized["strategy_params"]["ik_seed"]
         if not isinstance(seed, (list, tuple)) or not seed:

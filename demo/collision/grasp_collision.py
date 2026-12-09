@@ -291,7 +291,7 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
             return False
 
     def check_gripper_pose(self, world_from_control, *, safety_distance=0.0,
-                           gripper_width=None, floor_z=None, contact_target=None):
+                           gripper_width=None, floor_z=None, contact_target=None, use_planning_proxy=False):
         """Precheck only the articulated gripper at a known TCP pose, without IK."""
         from types import SimpleNamespace
         from demo.interaction.table_clearance import gripper_clearance, set_static_gripper_width
@@ -308,7 +308,7 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
         data.qpos[:] = backend.data.qpos
         data.qvel[:] = 0
         if gripper_width is not None:
-            set_static_gripper_width(model, data, gripper_width)
+            set_static_gripper_width(model, data, gripper_width, backend.gripper_controller.maximum_width)
         mujoco.mj_kinematics(model, data)
         if self.tcp_site_id < 0:
             raise ValueError('Gripper pose precheck requires the configured TCP site')
@@ -325,8 +325,7 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
         data.geom_xmat[tool_ids] = np.einsum('ij,njk->nik', delta[:3, :3], tool_rotations).reshape(-1, 9)
 
         if floor_z is not None:
-            from demo.interaction.table_clearance import TABLE_FLOOR_OFFSET_M
-            floor_limit = float(floor_z) + TABLE_FLOOR_OFFSET_M
+            floor_limit = float(floor_z) + safety_distance
             clearance = gripper_clearance(SimpleNamespace(model=model, data=data), floor_limit)
             if not clearance['success']:
                 return CollisionResult(True, float(clearance['clearance_m']), ({
@@ -369,6 +368,12 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
                 contacts.append({'geom1': self.body_names[int(model.geom_bodyid[tool])],
                                  'geom2': self.body_names[int(model.geom_bodyid[other])],
                                  'distance': distance, 'self_collision': False})
+        proxy = getattr(self, 'planning_proxy', None)
+        if use_planning_proxy and proxy is not None and not contacts:
+            hit = proxy.check_gripper_world(data, delta, set(other_ids), threshold)
+            if hit.in_collision:
+                return hit
+            minimum = min(minimum, hit.minimum_distance)
         return CollisionResult(bool(contacts), minimum, tuple(contacts))
 
     def capture_support(self):
@@ -409,18 +414,55 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
                 body = int(m.geom_bodyid[other])
                 if other in moving or body in self.robot_bodies:
                     continue
+                support = int(m.geom_bodyid[tool]) in payload_bodies and other in self.support_geoms
+                limit = payload_pair_limit(safety_distance, getattr(self, 'carrying_safety_distance', 0.),
+                                           int(m.geom_bodyid[tool]), body, payload_bodies,
+                                           self.robot_bodies, support=support)
                 distance = float(mujoco.mj_geomDistance(
-                    m, d, tool, other, max(.005, float(safety_distance) + .001), None))
-                if distance <= max(0., float(safety_distance)):
+                    m, d, tool, other, max(.005, float(limit) + .001), None))
+                if distance <= max(0., limit):
                     self._lift_clearance_pairs[frozenset((tool, other))] = distance
         if getattr(self, 'planning_proxy', None) is not None:
-            self.planning_proxy.capture_lift_clearance(safety_distance)
+            self.planning_proxy.capture_lift_clearance(safety_distance, moving)
 
     def clear_lift_clearance(self):
         self._lift_clearance_pairs = {}
         if getattr(self, 'planning_proxy', None) is not None:
             self.planning_proxy.lift_bounds.clear()
             self.planning_proxy._key = None
+
+    def _position_probe(self, d, joints, gripper_width=None):
+        b, m = self.backend, self.backend.model
+        d.qpos[:] = b.data.qpos
+        d.mocap_pos[:] = b.data.mocap_pos
+        d.mocap_quat[:] = b.data.mocap_quat
+        d.qvel[:] = 0
+        d.qpos[b.qpos_indices] = joints
+        if gripper_width is not None:
+            from demo.interaction.table_clearance import set_static_gripper_width
+            set_static_gripper_width(m, d, gripper_width, b.gripper_controller.maximum_width)
+        # Geometry queries need transforms only. Full forward dynamics builds
+        # contact constraints for even deliberately infeasible candidate poses.
+        mujoco.mj_kinematics(m, d)
+        controller = b.gripper_controller
+        held = getattr(controller, 'held_name', None)
+        payload_body = b.object_ids[held] if held else None
+        if held and m.jnt_type[m.body_jntadr[payload_body]] == mujoco.mjtJoint.mjJNT_FREE:
+            t = np.eye(4); t[:3, :3] = d.xmat[controller.base_id].reshape(3, 3); t[:3, 3] = d.xpos[controller.base_id]
+            # Forecast physical carrying from the measured relative pose; only the
+            # separate collision probe is moved, never the live dynamic object.
+            relative = controller._relative(payload_body) if controller.mode == 'physical' else controller.relative_pose
+            t = t @ relative
+            address = m.jnt_qposadr[m.body_jntadr[payload_body]]
+            d.qpos[address:address + 3] = t[:3, 3]
+            d.qpos[address + 3:address + 7] = Rotation.from_matrix(t[:3, :3]).as_quat()[[3, 0, 1, 2]]
+            mujoco.mj_kinematics(m, d)
+
+    def validate_lift_path(self, trajectory, request):
+        if getattr(self, '_lift_clearance_pairs', None) or getattr(
+                getattr(self, 'planning_proxy', None), 'lift_bounds', None):
+            from collision.lift_clearance import validate_lift_path
+            validate_lift_path(self, trajectory, request)
 
     def _leaves_lift_clearance(self, a, z, distance):
         initial_gap = getattr(self, '_lift_clearance_pairs', {}).get(frozenset((int(a), int(z))))
@@ -472,17 +514,7 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
         if not hasattr(self, 'backend'):
             return base
         b, d, m = self.backend, self.probe, self.backend.model
-        d.qpos[:] = b.data.qpos
-        d.mocap_pos[:] = b.data.mocap_pos
-        d.mocap_quat[:] = b.data.mocap_quat
-        d.qvel[:] = 0
-        d.qpos[b.qpos_indices] = joints
-        if gripper_width is not None:
-            from demo.interaction.table_clearance import set_static_gripper_width
-            set_static_gripper_width(m, d, gripper_width)
-        # Geometry queries need transforms only. Full forward dynamics builds
-        # contact constraints for even deliberately infeasible candidate poses.
-        mujoco.mj_kinematics(m, d)
+        self._position_probe(d, joints, gripper_width)
         closure_target = getattr(self, '_physical_closure_target', None)
         terminal_grasp_region = self._at_grasp_goal(d) or closure_target is not None
         controller = b.gripper_controller
@@ -497,16 +529,6 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
                         payload_bodies.add(body)
                         break
                     ancestor = int(m.body_parentid[ancestor])
-        if held and m.jnt_type[m.body_jntadr[payload_body]] == mujoco.mjtJoint.mjJNT_FREE:
-            t = np.eye(4); t[:3, :3] = d.xmat[controller.base_id].reshape(3, 3); t[:3, 3] = d.xpos[controller.base_id]
-            # Forecast physical carrying from the measured relative pose; only the
-            # separate collision probe is moved, never the live dynamic object.
-            relative = controller._relative(payload_body) if controller.mode == 'physical' else controller.relative_pose
-            t = t @ relative
-            address = m.jnt_qposadr[m.body_jntadr[payload_body]]
-            d.qpos[address:address + 3] = t[:3, 3]
-            d.qpos[address + 3:address + 7] = Rotation.from_matrix(t[:3, :3]).as_quat()[[3, 0, 1, 2]]
-            mujoco.mj_kinematics(m, d)
         dynamic_geoms = {g for g in self.geoms if self.body_names[m.geom_bodyid[g]] in self.dynamic_names}
         moving = self.tool_geoms | dynamic_geoms | {g for g in self.geoms if int(m.geom_bodyid[g]) in payload_bodies}
         target = held or b.contact_target or closure_target

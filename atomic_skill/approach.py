@@ -9,7 +9,7 @@ from atomic_action.motion.common.interaction import planning_failed_without_moti
 from atomic_action.motion.common.interaction import pose_request
 from demo.interaction.command_converter import _deep_merge
 from planning import candidate_distances, candidate_pose, run_candidate_search, search_distances
-from atomic_skill.pose_precheck import ordered_distances
+from atomic_skill.pose_precheck import ordered_distances, permits_detour
 
 
 class PoseSearchExecutor:
@@ -192,7 +192,7 @@ class ApproachSkill:
         # Every distance, camera-alignment attempt and final move_to fallback
         # belongs to this one wall-clock budget; retries must not reset it.
         from atomic_action.motion.common.utils.validation import validate_move_request
-        base = _deep_merge(e.resources.scene.get('move_defaults', {}), params.get('request', {}))
+        base = _deep_merge(e.resources.scene.get('move_defaults', {}), params.get('request', params.get('move_request', {})))
         base['target'] = pose_request(np.block([[rotation, position[:, None]],
                                                [np.zeros((1, 3)), np.ones((1, 1))]]))
         try:
@@ -202,9 +202,11 @@ class ApproachSkill:
         search_budget = float(base['constraints']['timeout'])
         search_deadline = search_started + search_budget
 
-        def move(name, *, batch_targets=None, **kwargs):
-            remaining = search_deadline - perf_counter()
-            if remaining < .1:  # Minimum validated Move request budget.
+        def move(name, *, detour, batch_targets=None, **kwargs):
+            now = perf_counter()
+            remaining = search_deadline - now
+            planning_remaining = min(remaining, search_started + base['planning']['planning_time'] - now)
+            if planning_remaining < .1:  # Minimum validated Move request budget.
                 self._fail('PLANNING_TIMEOUT', 'Approach exhausted its shared search timeout')
                 e.phases[-1]['error'].update(failed_stage='planning', recoverable=False,
                     details={'search_timeout_s': search_budget,
@@ -212,8 +214,8 @@ class ApproachSkill:
                 return False
             override = {
                 'motion': {'path_type': 'joint', 'path_constraint': 'soft', 'phase': 'approach'},
-                'planning': {'mode': 'collision_free', 'allow_replan': True,
-                             'planning_time': min(float(base['planning']['planning_time']), remaining)},
+                'planning': {'mode': 'collision_free' if detour else 'direct', 'allow_replan': detour,
+                             'planning_time': planning_remaining},
                 'constraints': {'timeout': remaining}}
             if batch_targets:
                 override['strategy_params'] = {'pose_target_candidates_world': batch_targets}
@@ -233,7 +235,7 @@ class ApproachSkill:
                                                     observation['target_world'])
             return transform
 
-        def attempt(distance, *, align_camera=False):
+        def attempt(distance, *, align_camera, detour):
             # Derive a complete pre-grasp transform from the final grasp pose.
             # The rotation is part of the candidate: IK and collision planning
             # must validate the gripper orientation together with its position.
@@ -258,7 +260,7 @@ class ApproachSkill:
             before = e.backend.physics_steps
             moved = move(
                     f"{operation}_approach_{int(round(float(distance) * 1000))}mm",
-                    spec={"mechanism_pose": candidate_pose}, contact=False)
+                    spec={"mechanism_pose": candidate_pose}, contact=False, detour=detour)
             if alignment is not None:
                 e.phases[-1]['wrist_observation'] = alignment
                 if moved:
@@ -275,13 +277,13 @@ class ApproachSkill:
         distances = search_distances(params, minimum=minimum, maximum=maximum, step=step, label='approach')
         uses_curobo = getattr(getattr(e, 'execute_motion', None), 'uses_curobo', None)
         batch = (getattr(e, 'batch_world_approach', False) and len(distances) > 1
-                 and callable(uses_curobo) and uses_curobo(params))
+                 and params.get('planning_method') != 'linear' and callable(uses_curobo) and uses_curobo(params))
 
-        def search(*, align_camera=False):
+        def search(*, align_camera, detour):
             if not batch:
                 return run_candidate_search(
                     ordered_distances(e, distances, lambda distance: transform_for(distance, align_camera=align_camera)),
-                    lambda distance: attempt(distance, align_camera=align_camera))
+                    lambda distance: attempt(distance, align_camera=align_camera, detour=detour))
             candidates = []
             for distance in distances:
                 transform = transform_for(distance)
@@ -299,7 +301,7 @@ class ApproachSkill:
                 return False
             _, first, _ = candidates[0]
             if not move(f'{operation}_approach_batch', position=first[:3, 3], rotation=first[:3, :3],
-                        contact=False, batch_targets=[pose_request(item[1]) for item in candidates[1:]]):
+                        contact=False, detour=detour, batch_targets=[pose_request(item[1]) for item in candidates[1:]]):
                 return False
             diagnostics = e.phases[-1]['trajectory']['diagnostics'] if len(candidates) > 1 else {}
             selected = diagnostics.get('pose_target_batch', {}).get('selected_index', 0)
@@ -311,16 +313,17 @@ class ApproachSkill:
                 e.successful_distance_m = float(distance)
             return True
 
-        if observation is not None:
-            if search(align_camera=True):
-                return True
-            # Never retry after motion or an execution failure.
-            if e.phases and not planning_failed_without_motion(e.phases[-1], e.backend, before_search):
-                e.wrist_observation['status'] = 'failed'
-                return False
-            e.wrist_observation['status'] = 'fallback_to_gripper_approach'
-        if search():
-            return True
+        allow_detour = permits_detour(base, params)
+        for detour in ([False, True] if allow_detour else [False]):
+            for align_camera in ([True, False] if observation is not None else [False]):
+                if search(align_camera=align_camera, detour=detour):
+                    if observation is not None and not align_camera:
+                        e.wrist_observation['status'] = 'fallback_to_gripper_approach'
+                    return True
+                if e.phases and not planning_failed_without_motion(e.phases[-1], e.backend, before_search):
+                    if observation is not None:
+                        e.wrist_observation['status'] = 'failed'
+                    return False
         failed = e.phases[-1] if e.phases else {}
         if not planning_failed_without_motion(failed, e.backend, before_search):
             return False
@@ -328,6 +331,6 @@ class ApproachSkill:
         # command could change its semantic point type or repeat perception.
         previous_error = deepcopy(failed.get('error'))
         moved = move(
-            f'{operation}_move_to', position=position, rotation=rotation, contact=False)
+            f'{operation}_move_to', detour=allow_detour, position=position, rotation=rotation, contact=False)
         e.phases[-1].update(fallback_from='approach', approach_search_error=previous_error)
         return moved

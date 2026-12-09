@@ -75,9 +75,6 @@ class TaskSkillExecutor:
         clear = getattr(self.checker, 'clear_lift_clearance', None)
         lift = command['skill_name'] == 'lift_up'
         with ExitStack() as cleanup:
-            scope = getattr(self.checker, 'lift_payload_collision_scope', None)
-            if lift and callable(scope):
-                cleanup.enter_context(scope())
             if lift and callable(capture) and callable(clear):
                 cleanup.callback(clear)
                 margin = float(self.resources.scene.get('move_defaults', {})

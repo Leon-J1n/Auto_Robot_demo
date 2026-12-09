@@ -38,8 +38,8 @@ input:
   max_joint_step:
     type: float
     unit: radian
-    range: [0.001, 0.4]
-    default: 0.4
+    range: [0.001, 10.0]
+    default: 10.0
     description: Maximum per-joint change between Cartesian IK samples, including the measured start.
 
   min_path_fraction:

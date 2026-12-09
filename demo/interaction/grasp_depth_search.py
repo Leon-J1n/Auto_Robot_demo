@@ -7,13 +7,12 @@ import numpy as np
 GRASP_DEPTHS_M = tuple(mm / 1000. for mm in range(30, -1, -5))
 
 
-def floor_fallback_candidates(resolved, checker, seed):
+def floor_fallback_candidates(resolved, checker, seed, *, safety_distance=.003):
     """Keep XY/yaw and place the open tool 3 mm above the raised table floor."""
     import mujoco
     from types import SimpleNamespace
     from demo.interaction.table_clearance import (table_floor, set_static_gripper_width,
-                                                 gripper_clearance, DEFAULT_OPEN_WIDTH_M,
-                                                 TABLE_FLOOR_OFFSET_M)
+                                                 gripper_clearance)
     runtime = checker.backend
     model = runtime.model
     data = getattr(checker, '_floor_fallback_probe', None)
@@ -21,7 +20,8 @@ def floor_fallback_candidates(resolved, checker, seed):
         data = checker._floor_fallback_probe = mujoco.MjData(model)
     data.qpos[:] = runtime.data.qpos
     data.qpos[runtime.qpos_indices] = seed
-    set_static_gripper_width(model, data, DEFAULT_OPEN_WIDTH_M)
+    open_width = runtime.gripper_controller.maximum_width
+    set_static_gripper_width(model, data, open_width, maximum_width=open_width)
     mujoco.mj_kinematics(model, data)
     site = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, 'tcp')
     if site < 0:
@@ -46,7 +46,7 @@ def floor_fallback_candidates(resolved, checker, seed):
             data.geom_xmat[geom] = (transform[:3, :3] @ rotations[geom]).reshape(9)
         floor = table_floor(runtime, grasp[:3, 3])
         clearance = gripper_clearance(SimpleNamespace(model=model, data=data), floor)
-        floor_limit = floor + TABLE_FLOOR_OFFSET_M
+        floor_limit = floor + safety_distance
         shift = floor_limit + .003 - clearance['gripper_lowest_z_m']
         control[2, 3] += shift
         grasp[2, 3] += shift
@@ -54,9 +54,9 @@ def floor_fallback_candidates(resolved, checker, seed):
         candidate.update(world_from_control=control.tolist(), world_from_grasp=grasp.tolist(),
             grasp_depth_offset_m=-float(shift), floor_fallback={
                 'used': True, 'table_height_m': floor, 'table_floor_z_m': floor_limit,
-                'table_floor_offset_m': TABLE_FLOOR_OFFSET_M, 'minimum_open_clearance_m': .003,
-                'minimum_table_clearance_m': TABLE_FLOOR_OFFSET_M + .003,
-                'gripper_configuration': 'preclosure_open', 'open_width_m': DEFAULT_OPEN_WIDTH_M,
+                'table_floor_offset_m': safety_distance, 'minimum_open_clearance_m': .003,
+                'minimum_table_clearance_m': safety_distance + .003,
+                'gripper_configuration': 'preclosure_open', 'open_width_m': open_width,
                 'vertical_shift_m': float(shift),
                 'original_grasp_z_m': float(np.asarray(source['world_from_grasp'])[2, 3]),
                 'adjusted_grasp_z_m': float(grasp[2, 3]),
@@ -75,8 +75,7 @@ def validate_depth_candidate(resolved, candidate, joints, kin, checker, seed, sa
     goal = np.asarray(candidate['world_from_control'], dtype=float)
     grasp = np.asarray(candidate['world_from_grasp'], dtype=float)
     if resolved.get('visual_estimate', {}).get('grasp_type') == 'handle':
-        from demo.interaction.table_clearance import DEFAULT_OPEN_WIDTH_M
-        hit = checker.check(joints, safety_distance=safety_distance, gripper_width=DEFAULT_OPEN_WIDTH_M)
+        hit = checker.check(joints, safety_distance=safety_distance, gripper_width=checker.backend.gripper_controller.maximum_width)
         geometry = {'success': not hit.in_collision,
                     'reason': 'grasp_geometry_collision' if hit.in_collision else 'static_geometry_valid',
                     'contacts': list(hit.contacts), 'validation_mode': 'static_open_geometry'}

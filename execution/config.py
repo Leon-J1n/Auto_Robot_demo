@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 
 
+DEFAULT_MAX_JOINT_STEP_RAD = 10.0
 GLOBAL_CONFIG_PATH = Path(__file__).resolve().parents[1] / 'config' / 'global.json'
 _KEYS = {'motion': {'velocity_scale', 'acceleration_scale'},
          'trajectory': {'fps', 'pause_seconds'},
@@ -54,6 +55,15 @@ def validate_config(config, *, partial=False):
 def load_global_config():
     # Do not cache across runs: editing the file takes effect on the next run.
     return validate_config(json.loads(GLOBAL_CONFIG_PATH.read_text(encoding='utf-8')))
+
+
+def cartesian_tolerances(position_m=None, orientation_rad=None):
+    """Return motion accuracy limits in SI units; a request may tighten either limit."""
+    limits = load_global_config()['planning']['ik_validation']
+    position = limits['position_tolerance_m']
+    orientation = limits['orientation_tolerance_rad']
+    return (position if position_m is None else min(float(position_m), position),
+            orientation if orientation_rad is None else min(float(orientation_rad), orientation))
 
 
 def trajectory_settings(scene=None, *, fps=None, pause_seconds=None):

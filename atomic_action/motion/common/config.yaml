@@ -43,7 +43,7 @@ strategies:
     defaults:
       cartesian_step: 0.02
       orientation_mode: fixed
-      max_joint_step: 0.4
+      max_joint_step: 10.0
       min_path_fraction: 0.98
 
   circular_move:

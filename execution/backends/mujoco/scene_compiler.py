@@ -7,6 +7,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from ...resources import component, pose_matrix
+from collision.assets.fixed_urdf import physics_object
 
 def exclude_arm_neighbours(root, resources):
     # MuJoCo does not automatically filter a moving link against its welded
@@ -197,6 +198,7 @@ def compile_scene(resources, output_dir):
     world = ET.SubElement(root, 'worldbody')
     ET.SubElement(world, 'light', pos='0 -2 4', dir='0 0 -1', directional='true', diffuse='0.4 0.4 0.4')
     for obj in resources.scene['objects']:
+        obj = physics_object(obj, resources.asset_root)
         name = obj['object_name_in_scene']
         t = pose_matrix(obj)
         object_scale = np.asarray(component(obj, 'Transform').get('scale', [1, 1, 1]), dtype=float)

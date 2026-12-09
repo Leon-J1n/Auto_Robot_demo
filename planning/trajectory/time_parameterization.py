@@ -4,7 +4,7 @@ import time
 from typing import Any, Mapping
 import numpy as np
 from ..common.errors import PlanningError
-from execution.config import motion_settings
+from execution.config import cartesian_tolerances, motion_settings
 from ..constraints.collision_sampling import collision_sampling_settings, rrt_resolution, spline_collision_samples
 
 
@@ -76,6 +76,10 @@ def prepare_continuous_trajectory(trajectory, move_request, *, collision_checker
         references, duration = sample(profile)
         validation_points = spline_collision_samples(profile, collision_resolution, spline_subdivisions)
     trajectory_sampling_s = time.perf_counter() - sampling_started
+    constraints = move_request.get('constraints', {})
+    angle = constraints.get('orientation_tolerance')
+    position_tolerance, orientation_tolerance = cartesian_tolerances(
+        constraints.get('position_tolerance'), np.deg2rad(angle) if angle is not None else None)
     linear_validation_s = 0.0
     if kinematics is not None and move_request.get('motion', {}).get('path_type') == 'linear':
         linear_validation_started = time.perf_counter()
@@ -91,7 +95,7 @@ def prepare_continuous_trajectory(trajectory, move_request, *, collision_checker
         for q in geometry_points:
             actual = np.asarray(kinematics.forward(q)['position'])
             fraction = np.clip(float((actual-origin) @ direction)/length_squared, 0, 1) if length_squared > 1e-16 else 0
-            if np.linalg.norm(actual-origin-fraction*direction) > 0.005:
+            if np.linalg.norm(actual-origin-fraction*direction) > position_tolerance:
                 raise PlanningError('Smoothed trajectory exceeds linear path tolerance', code='TRAJECTORY_INVALID',
                                     recoverable=True, details={'stage':'execution_preparation'})
         linear_validation_s = time.perf_counter() - linear_validation_started
@@ -145,7 +149,7 @@ def prepare_continuous_trajectory(trajectory, move_request, *, collision_checker
                                 else rotation @ start['rotation_matrix'])
             max_position_error = max(max_position_error, float(np.linalg.norm(pose['position'] - desired)))
             max_orientation_error = max(max_orientation_error, float(Rotation.from_matrix(desired_rotation.T @ pose['rotation_matrix']).magnitude()))
-        if max_position_error > 0.005 or max_orientation_error > 0.02:
+        if max_position_error > position_tolerance or max_orientation_error > orientation_tolerance:
             raise PlanningError('Smoothed trajectory exceeds circular path tolerance', code='TRAJECTORY_INVALID',
                                 recoverable=True, details={'position_error_m': max_position_error,
                                                           'orientation_error_rad': max_orientation_error})

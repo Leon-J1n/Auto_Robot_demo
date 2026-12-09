@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-DEFAULT_OPEN_WIDTH_M = .08
-
 
 class GraspAction:
     """Close the gripper and let measured contact determine whether it holds."""
@@ -38,7 +36,8 @@ class GraspAction:
         timeout = float(constraints.get('timeout', 30.0))
         from execution.config import gripper_settings
         speeds = gripper_settings(params)
-        controller.open(float(params.get('open_width', DEFAULT_OPEN_WIDTH_M)),
+        open_width = params['open_width'] if 'open_width' in params else controller.maximum_width
+        controller.open(float(open_width),
                         speed=float(speeds['open_speed']), timeout=timeout)
         result = controller.close(
             float(params.get('close_width', 0.0)),

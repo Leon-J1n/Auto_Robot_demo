@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 import numpy as np
+
+from execution.config import DEFAULT_MAX_JOINT_STEP_RAD
 from kinematics import IKError
 
 from ..pose_utils import effective_orientation
@@ -167,7 +169,7 @@ class LinearMove:
         current_seed = np.asarray(branch_seed, dtype=float)
         ik_diagnostics = []
         first_collision = None
-        max_step = float(request["strategy_params"].get("max_joint_step", 0.4))
+        max_step = float(request["strategy_params"].get("max_joint_step", DEFAULT_MAX_JOINT_STEP_RAD))
         if cache is None:
             cache = {"ik": {}, "collision": {}, "ik_hits": 0, "collision_hits": 0}
 

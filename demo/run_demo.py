@@ -663,6 +663,9 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                 command_place_cycles=visual_place_cycles,
                 command_place_parameters=visual_place_parameters,
             )
+            from demo.interaction.visual_targets import picks_for_push
+            resolver.closing_grasps = picks_for_push(commands)
+            report['grasp_localization_attempts'] = resolver.grasp_attempts
         else:
             backend.load(resources, output / 'runtime' / backend_name)
         report['consistency'] = coordinator.validate_consistency(resources, kin, checker, backend)

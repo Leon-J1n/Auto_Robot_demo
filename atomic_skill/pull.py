@@ -99,9 +99,12 @@ class PullMotionExecutor:
         req=_deep_merge(req,override or {})
         req['target']={'type':'pose','frame':'world','position':dict(zip('xyz',control_position)),
                        'orientation':dict(representation='quaternion',**dict(zip('xyzw',quat)))}
-        req['motion']={'path_type':'linear' if linear else 'joint', 'path_constraint':'hard' if linear else 'soft'}
+        req.setdefault('motion', {}).update(path_type='linear' if linear else 'joint',
+                                            path_constraint='hard' if linear else 'soft')
         if linear:
-            req['planning']={'mode':'direct','allow_replan':False,'planning_time':5}
+            planning = req.setdefault('planning', {})
+            planning.update(mode='direct', allow_replan=False,
+                            planning_time=min(5., planning.get('planning_time', 5.)))
         return req
 
 
@@ -116,6 +119,7 @@ class PullMotionExecutor:
         elif spec:
             spec={'target':self.params['target'],'link':self.params.get('link'),**deepcopy(spec)}
             req=motion_request(self.resources,self.backend,spec,blackboard=self.sync.blackboard)
+            req=_deep_merge(req, override or {})
         else:
             req=self._control_request(np.asarray(position),np.asarray(rotation),linear,override)
         def record(state):
@@ -274,9 +278,13 @@ class PullMotionExecutor:
             approach_params = {
                 'target_pose': deepcopy(p['contact']['mechanism_pose']),
                 'search': deepcopy(p.get('approach_search') or {}),
+                'request': deepcopy(p.get('move_request', {})),
                 'pose_axis': p.get('pose_axis', '+z'),
             }
-            ApproachSkill(self).execute(operation, params=approach_params)
+            before = self.backend.physics_steps
+            if not ApproachSkill(self).execute(operation, params=approach_params):
+                if not self.phases or not planning_failed_without_motion(self.phases[-1], self.backend, before):
+                    return False
         for phase in ('contact',):
             if not p.get(phase):
                 continue

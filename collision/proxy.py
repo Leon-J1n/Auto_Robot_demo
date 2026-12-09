@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from collision.backends.simplatform_fcl import CollisionResult
+from collision.environment_boxes import FIT_VERSION, fit_environment_boxes
 
 
 RIGID_PART_CELL_SIZE_M = .025
@@ -364,7 +365,10 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
         groups.setdefault(key, []).append(i)
     reused_geometry = False
     output = None
-    if (geometry_template is not None and raw.get('arm_bodies') == geometry_template.get('arm_bodies')
+    if (geometry_template is not None
+            and geometry_template.get('planning_proxy', {}).get('environment_box_fit') == FIT_VERSION
+            and geometry_template['planning_proxy'].get('options') == options
+            and raw.get('arm_bodies') == geometry_template.get('arm_bodies')
             and raw.get('payload_bodies') == geometry_template.get('payload_bodies')):
         by_id = {g['id']: i for i, g in enumerate(geoms)}
         candidate = geometry_template['geometries']
@@ -414,34 +418,19 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
                     output.append(item)
                 continue
             cover_start = len(output)
-            boxes = []
+            parts = []
             for i in members:
-                g = geoms[i]
-                transform = np.asarray(g['matrix'], dtype=float)
+                geom = geoms[i]
+                transform = np.asarray(geom['matrix'], dtype=float)
                 if not robot:
-                    transform = np.linalg.inv(body_world) @ transform
-                points = _local_points(g, point_cache) @ transform[:3, :3].T + transform[:3, 3]
-                boxes.append((points.min(axis=0), points.max(axis=0)))
-            bins = [list(range(len(boxes)))]
-            if not robot and first['body_name'] in options['container_names']:
-                # Five open-top slabs. Assign each source convex part to one side,
-                # then enclose that entire part; every source volume remains covered.
-                low = np.min([b[0] for b in boxes], axis=0)
-                high = np.max([b[1] for b in boxes], axis=0)
-                extent = np.maximum(high - low, 1.e-8)
-                sides = {}
-                for j, (a, z) in enumerate(boxes):
-                    distances = np.r_[(a - low) / extent, (high - z) / extent]
-                    thickness = (z - a) / extent
-                    score = distances + np.r_[thickness, thickness]
-                    score[5] = np.inf  # No top/lid slab.
-                    side = int(np.argmin(score))
-                    sides.setdefault(side, []).append(j)
-                bins = list(sides.values())
-            for selection in bins:
+                    transform = np.linalg.solve(body_world, transform)
+                parts.append(_local_points(geom, point_cache) @ transform[:3, :3].T + transform[:3, 3])
+            if robot:
+                fitted = [(range(len(members)), None, None)]
+            else:
+                fitted = fit_environment_boxes(parts, open_container=first['body_name'] in options['container_names'])
+            for selection, local, half_size in fitted:
                 selected = [members[j] for j in selection]
-                low = np.min([boxes[j][0] for j in selection], axis=0)
-                high = np.max([boxes[j][1] for j in selection], axis=0)
                 item = dict(id=len(output), body=first['body'], robot=robot,
                             name=f'proxy_{len(output)}', body_name=first['body_name'],
                             source_geoms=[int(geoms[j]['id']) for j in selected],
@@ -471,11 +460,11 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
                     elif len(selected) == 1 and first['kind'] in ('cylinder', 'capsule'):
                         spheres = _cover_axial(first, cell)
                     else:
-                        spheres = _cover_box(low, high, cell)
+                        points = np.concatenate(parts)
+                        spheres = _cover_box(points.min(axis=0), points.max(axis=0), cell)
                     item.update(kind='sphere_set', size=[0., 0., 0.], matrix=np.eye(4).tolist(), spheres=spheres)
                 else:
-                    local = np.eye(4); local[:3, 3] = (low + high) / 2
-                    item.update(kind='box', size=((high - low) / 2 + 1.e-8).tolist(),
+                    item.update(kind='box', size=half_size.tolist(),
                                 local_matrix=local.tolist(), matrix=(body_world @ local).tolist())
                 output.append(item)
             point_cache[cover_key] = [dict(item) for item in output[cover_start:]]
@@ -505,6 +494,7 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
         item.pop('source_index')
     report = dict(schema_version=1, geometry_source='source_convex_geometry',
                   source_geometry_count=len(geoms), proxy_geometry_count=len(output),
+                  environment_box_fit=FIT_VERSION,
                   robot_spheres=sum(len(g.get('spheres', [])) for g in output),
                   world_boxes=sum(not g['robot'] for g in output), options=options,
                   arm_model=arm_model, arm_profile=arm_model if profile is not None else None,
@@ -729,23 +719,68 @@ class PlanningProxy:
                 self._paths.clear()
                 raise RuntimeError('Scene or policy changed during proxy collision validation')
 
-    def capture_lift_clearance(self, safety_distance):
-        """Measure proxy gaps at scope entry; never copy a mesh's gap to spheres."""
+    def check_gripper_world(self, data, delta, environment_ids, safety_distance):
+        """Test the GPU gripper spheres at a proposed TCP against eligible world boxes."""
+        snapshot = self.prepare(dict(safety_distance=safety_distance), need_cpu_pairs=False)
+        world = [i for i, box in enumerate(self.world)
+                 if not environment_ids.isdisjoint(box['source_geoms'])]
+        groups = [group['id'] for group in self.robots
+                  if not self.checker.tool_geoms.isdisjoint(group['source_geoms'])]
+        indices = np.flatnonzero(np.isin(self.sphere_geoms, groups))
+        if not len(indices) or not world:
+            return CollisionResult(False, float('inf'), ())
+        bodies = self.sphere_bodies[indices]
+        centers = (np.einsum('nij,nj->ni', data.xmat[bodies].reshape(-1, 3, 3), self.spheres[indices, :3])
+                   + data.xpos[bodies])
+        centers = centers @ delta[:3, :3].T + delta[:3, 3]
+        local = np.einsum('swi,wij->swj', centers[:, None] - self.world_centers[world],
+                          self.world_rotations[world])
+        q = np.abs(local) - self.world_half[world]
+        gaps = np.linalg.norm(np.maximum(q, 0), axis=2) + np.minimum(q.max(axis=2), 0)
+        gaps -= self.spheres[indices, 3, None]
+        limits = _limits(snapshot['policy'], self.geometries)
+        box_ids = [self.world[i]['id'] for i in world]
+        pair_limits = limits[np.ix_(self.sphere_geoms[indices], box_ids)]
+        deficit = pair_limits - gaps
+        sphere, box = np.unravel_index(np.argmax(deficit), gaps.shape)
+        minimum = float(np.min(gaps, where=np.isfinite(pair_limits), initial=np.inf))
+        if deficit[sphere, box] <= 1.e-7:
+            return CollisionResult(False, minimum, ())
+        gap = float(gaps[sphere, box])
+        return CollisionResult(True, gap, ({
+            'geom1': self.geometries[self.sphere_geoms[indices[sphere]]]['body_name'],
+            'geom2': self.world[world[box]]['body_name'], 'distance': gap,
+            'geometry_source': 'planning_proxy', 'self_collision': False},))
+
+    def _lift_box_gap(self, centers, radii, world_index):
+        local = (centers - self.world_centers[world_index]) @ self.world_rotations[world_index]
+        q = np.abs(local) - self.world_half[world_index]
+        gaps = np.linalg.norm(np.maximum(q, 0), axis=1) + np.minimum(q.max(axis=1), 0)
+        return float(np.min(gaps - radii))
+
+    def capture_lift_clearance(self, safety_distance, moving_geoms):
+        """Measure both source-selected and independently tight proxy pairs at lift entry."""
         self.lift_bounds.clear()
         self._key = None
         self.prepare(dict(safety_distance=safety_distance), need_cpu_pairs=False)
         centers = self._centers([self.checker.backend.get_joint_positions()], None)[0]
-        source = set(self.checker._lift_clearance_pairs)
+        source = self.checker._lift_clearance_pairs
+        allowed = {tuple(pair) for pair in self._base_proxy_policy['allowed_pairs']}
         for robot in self.robots:
+            if moving_geoms.isdisjoint(robot['source_geoms']):
+                continue
             indices = np.flatnonzero(self.sphere_geoms == robot['id'])
             for j, world in enumerate(self.world):
-                if not any(frozenset((a,b)) in source for a in robot['source_geoms'] for b in world['source_geoms']):
+                if tuple(sorted((robot['id'], world['id']))) in allowed:
                     continue
-                delta = (centers[indices] - self.world_centers[j]) @ self.world_rotations[j]
-                q = np.abs(delta) - self.world_half[j]
-                gap = float(np.min(np.linalg.norm(np.maximum(q,0),axis=-1) + np.minimum(np.max(q,axis=-1),0) - self.spheres[indices,3]))
+                key = _pair_key(robot, world)
+                normal_limit = self._lift_base_limits[key][2]
+                gap = self._lift_box_gap(centers[indices], self.spheres[indices, 3], j)
+                if gap > max(0., normal_limit) and not any(
+                        frozenset((a, b)) in source for a in robot['source_geoms'] for b in world['source_geoms']):
+                    continue
                 lower = gap - 1.e-6 if gap < 0 else max(0., gap - 1.e-6)
-                self.lift_bounds[_pair_key(robot,world)] = lower
+                self.lift_bounds[key] = lower
         self._key = None
 
     def _centers(self, configurations, gripper_width):
@@ -761,7 +796,7 @@ class PlanningProxy:
         data.mocap_quat[:] = runtime.data.mocap_quat
         if gripper_width is not None:
             from demo.interaction.table_clearance import set_static_gripper_width
-            set_static_gripper_width(model, data, gripper_width)
+            set_static_gripper_width(model, data, gripper_width, runtime.gripper_controller.maximum_width)
         controller = runtime.gripper_controller
         held = getattr(controller, 'held_name', None)
         payload = runtime.object_ids.get(held) if held else None

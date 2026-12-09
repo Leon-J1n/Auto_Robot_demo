@@ -138,13 +138,13 @@ input:
         type: float
         unit: meter
         range: [0.0, 0.1]
-        default: 0.005
+        description: Defaults to planning.ik_validation.position_tolerance_m in config/global.json.
 
       orientation_tolerance:
         type: float
         unit: degree
         range: [0.0, 180.0]
-        default: 2.0
+        description: Defaults to planning.ik_validation.orientation_tolerance_rad in config/global.json.
 
       keep_end_effector_orientation:
         type: boolean
@@ -187,8 +187,8 @@ input:
       max_joint_step:
         type: float
         unit: radian
-        range: [0.001, 0.4]
-        default: 0.4
+        range: [0.001, 10.0]
+        default: 10.0
       linear_search_mode:
         type: string
         enum: [fast, exhaustive]

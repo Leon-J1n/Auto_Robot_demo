@@ -130,7 +130,7 @@ class ObjectLibraryGraspResolver:
 
     @staticmethod
     def select_approach(resolved, checker, *, safety_distance=.003, grasp_index=None):
-        from demo.interaction.table_clearance import DEFAULT_OPEN_WIDTH_M, table_floor
+        from demo.interaction.table_clearance import table_floor
 
         precheck = getattr(checker, 'check_gripper_pose', None)
         evidence = resolved.get('visual_estimate', {})
@@ -146,8 +146,8 @@ class ObjectLibraryGraspResolver:
                 if evidence.get('grasp_type') != 'handle' and hasattr(getattr(checker, 'backend', None), 'model'):
                     floor = table_floor(checker.backend, np.asarray(candidate['world_from_grasp'])[:3, 3])
                 hit = precheck(candidate['world_from_control'], safety_distance=safety_distance,
-                               gripper_width=DEFAULT_OPEN_WIDTH_M, floor_z=floor,
-                               contact_target=(resolved['target_name'], resolved['target_id']))
+                               gripper_width=checker.backend.gripper_controller.maximum_width, floor_z=floor,
+                               contact_target=(resolved['target_name'], resolved['target_id']), use_planning_proxy=True)
                 attempt.update(status='rejected' if hit.in_collision else 'clear', contacts=list(hit.contacts))
             else:
                 attempt['status'] = 'unavailable'

@@ -125,6 +125,9 @@ class _MoveExecutor:
             planning_stages = trajectory.get("diagnostics", {}).get("planning_stages_s")
             if planning_stages:
                 timing["planner_stages"] = dict(planning_stages)
+            validate_lift = getattr(self.collision_checker, 'validate_lift_path', None)
+            if callable(validate_lift) and normalized['constraints']['avoid_collision']:
+                validate_lift(trajectory, normalized)
             stage_started = time.perf_counter()
             try:
                 execution_result = self._execute_trajectory(trajectory, normalized, context)
@@ -271,6 +274,8 @@ class _MoveExecutor:
         validator = path_request.get("candidate_validator")
         best = None
         best_base_cost = float('inf')
+        direct_only = (request['planning'].get('mode') == 'direct' or
+                       request['planning'].get('planner_type') == 'direct')
         pending = []
         failures = []
         evaluated = 0
@@ -439,14 +444,14 @@ class _MoveExecutor:
                 candidate_timing['direct_elapsed_s'] = time.perf_counter() - direct_started
                 remaining = search_deadline() - time.perf_counter()
                 entry = (lower_bound, path, exc)
-                if remaining > 0 and best is None:
+                if not direct_only and remaining > 0 and best is None:
                     # A cold solve captures CUDA graphs on its first call.
                     # Dividing by IK branch count repeatedly killed that call
                     # just before completion, forcing another cold worker.
                     budget = remaining
                     if not bypass(entry, budget):
                         pending.append(entry)
-                else:
+                elif not direct_only:
                     pending.append(entry)
             except PlanningError as exc:
                 candidate_timing.update(direct_success=False, direct_collision=False,

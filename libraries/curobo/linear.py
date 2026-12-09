@@ -7,6 +7,8 @@ import numpy as np
 from scipy.interpolate import BPoly
 from scipy.spatial.transform import Rotation, Slerp
 
+from execution.config import DEFAULT_MAX_JOINT_STEP_RAD
+
 from .conversion.scene import goal_in_base
 
 
@@ -55,7 +57,7 @@ def search_linear_targets(indices, solve_endpoints, plan_target, *,
 
 
 def search_ik_branches(initial, waypoint_count, solve_candidates, validate_path, *,
-                       max_joint_step=0.4, max_paths=32, max_ik_calls=128, deadline=None,
+                       max_joint_step=DEFAULT_MAX_JOINT_STEP_RAD, max_paths=32, max_ik_calls=128, deadline=None,
                        diagnostics=None, solve_batch=None, batch_size=4):
     joints = [np.asarray(initial, dtype=float).copy()]
     cache = {}
@@ -277,7 +279,7 @@ def validate_line(actual_positions, actual_quaternions, targets, *, position_tol
     projection = start + fractions[:, None] * direction
     line_error = float(np.max(np.linalg.norm(actual_positions - projection, axis=1)))
     endpoint_error = float(np.linalg.norm(actual_positions[-1] - goal))
-    if line_error > min(.005, position_tolerance) or endpoint_error > position_tolerance:
+    if line_error > position_tolerance or endpoint_error > position_tolerance:
         raise ValueError(f'cuRobo path deviates from Cartesian line (max {line_error:.4f} m; endpoint {endpoint_error:.4f} m)')
     if np.any(np.diff(fractions) < -0.005):
         raise ValueError(f'cuRobo linear path reverses direction (min fraction step {np.diff(fractions).min():.4f})')

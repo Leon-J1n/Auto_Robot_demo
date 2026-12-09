@@ -70,7 +70,7 @@ def export_runtime(runtime, checker, constraints: dict, cache_dir=None, *, _raw=
         data.mocap_quat[:] = runtime.data.mocap_quat
         if gripper_width is not None:
             from demo.interaction.table_clearance import set_static_gripper_width
-            set_static_gripper_width(model, data, gripper_width)
+            set_static_gripper_width(model, data, gripper_width, runtime.gripper_controller.maximum_width)
         mujoco.mj_kinematics(model, data)
         controller = runtime.gripper_controller
         held = getattr(controller, 'held_name', None)

@@ -18,6 +18,7 @@ def _hint(frame, world):
 
 
 def prepare(resolver, commands, resources):
+    from demo.interaction.grasp_localization import target_mask
     board, backend = resolver.blackboard, resolver.backend
     resolver.operation_ids = infer_operation_ids(commands)
     state = backend.get_state()
@@ -25,6 +26,7 @@ def prepare(resolver, commands, resources):
     frame = backend.get_camera_frame('global')
     labels = backend.camera_body_labels(frame)
     operations, contexts, deferred = [], {}, {}
+    grasp_masks = {}
     for command in commands:
         skill = command['skill_name']
         if skill not in ('pick', 'put'):
@@ -60,14 +62,43 @@ def prepare(resolver, commands, resources):
         hint = _hint(frame, np.asarray(center))
         if hint is None:
             continue
+        if kind == 'grasp':
+            handle = resolver.is_visual_handle(params['target'], resources)
+            try:
+                mask = target_mask(backend, frame, name, target, handle=handle, closing=key in resolver.closing_grasps,
+                                   labels=labels)
+            except GraspResolutionError as exc:
+                deferred[key] = str(exc)
+                continue
+            grasp_masks[key] = mask, handle
         operations.append(dict(command_id=key, point_type=kind, target=target.get('target_description', anchor),
                                hint_xy=hint, **relation))
         contexts[key] = (name, anchor, body, region)
+    for op in operations:
+        key = op['command_id']
+        if op['point_type'] == 'grasp':
+            resolver.grasp_attempts.setdefault(key, []).append(dict(attempt=1, camera=frame.camera_id,
+                sequence=frame.sequence, source='global_perception', reason='全局观察未确认目标点'))
     estimates = resolver.estimator.estimate_operations(frame, operations) if operations else {}
     for key, estimate in estimates.items():
         name, anchor, body, region = contexts[key]
         u, v = (estimate['pixel'][axis] for axis in 'xy')
-        if labels[v, u] != body or not np.isfinite(frame.depth[v, u]):
+        if key in grasp_masks:
+            record = resolver.grasp_attempts[key][-1]
+            record.update(pixel=estimate['pixel'], world_point=estimate['world_point'], depth_m=estimate['depth_m'])
+            mask, handle = grasp_masks[key]
+            if not mask[v, u] or (estimate.get('confidence') is not None and estimate['confidence'] < .5):
+                record['reason'] = '全局抓取点未通过目标把手归属校验' if handle else '全局抓取点未通过目标归属校验'
+                deferred[key] = record['reason']
+                continue
+            record.pop('reason', None)
+            record['accepted'] = True
+            body = int(labels[v, u])
+            visible_name = backend.model.body(body).name
+            if visible_name in board.objects:
+                anchor = visible_name
+            estimate['localization_attempts'] = [dict(record)]
+        elif labels[v, u] != body or not np.isfinite(frame.depth[v, u]):
             deferred[key] = 'pixel does not show the intended surface'
             continue
         if region:

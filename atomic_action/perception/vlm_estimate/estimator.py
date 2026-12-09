@@ -42,6 +42,7 @@ class VLMPointEstimator:
         point_type: str,
         target: str,
         instruction: str | None = None,
+        allow_axis_retry: bool = True,
     ) -> dict[str, Any]:
         request_times = []
         try:
@@ -52,7 +53,7 @@ class VLMPointEstimator:
         except InvalidPointDepth as exc:
             exc.details['details'].update(camera_id=frame.camera_id, sequence=frame.sequence)
             raise
-        if (point_type == 'grasp' and result.get('axis_status') == 'invalid'
+        if (allow_axis_retry and point_type == 'grasp' and result.get('axis_status') == 'invalid'
                 and not result.get('axis_depth_failure')):
             reason = result['axis_reason']
             retry_instruction = ((instruction.strip() + '\n') if instruction else '') + (
@@ -169,6 +170,7 @@ class VLMPointEstimator:
         prompt = (
             "Identify visible interaction points in this overhead image. For pick choose the "
             "visible grasp surface. For put choose an empty support surface in the requested region. "
+            "For put with relation at, stay within the central 80% of the target length and width. "
             "hint_xy is a normalized approximate location. Return one JSON object keyed by command ID. "
             "Use null when unavailable or occluded. Otherwise return normalized x,y (origin top left), "
             "and for picks is_elongated and axis_points as two normalized {x,y} points when elongated. "

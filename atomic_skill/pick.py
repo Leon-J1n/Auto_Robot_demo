@@ -90,14 +90,13 @@ class DemoInteractionPick(DemoInteractionMove):
                           retreat_lift_height=0.):
         if skill in {'pick', 'put'}:
             # Pick/put go directly to the selected interaction control pose. Try a
-            # Cartesian move first with a relaxed per-waypoint joint step; if
+            # Cartesian move first with the configured per-waypoint joint step; if
             # that branch cannot be built, the runner retries the same target
             # through a joint move before closing/opening the gripper.
             linear = deepcopy(base)
             linear['motion'].update(path_type='linear', path_constraint='soft', phase='contact')
             linear.setdefault('planning', {}).update(mode='direct', allow_replan=False)
-            linear.setdefault('strategy_params', {}).update(
-                max_joint_step=0.8, linear_search_mode='fast')
+            linear.setdefault('strategy_params', {})['linear_search_mode'] = 'fast'
             if resolved.get('contact_validation_deferred'):
                 linear['motion']['path_constraint'] = 'hard'
                 resolved['approach'] = {'used': False, 'mode': 'direct_grasp_move',

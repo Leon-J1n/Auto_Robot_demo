@@ -147,6 +147,10 @@ class TargetBlackboard:
             'estimate': deepcopy(estimate),
         }
 
+    def clear_visual_grasp(self, name):
+        self.clear_grasp_anchor(name)
+        self._visual_grasps.pop(name, None)
+
     def visual_grasp(self, name):
         cached = self._visual_grasps.get(name)
         if cached is None:

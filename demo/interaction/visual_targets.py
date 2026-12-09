@@ -54,20 +54,42 @@ def infer_command_place_parameters(commands):
     return {command_id: dict(requests[cycle]) for command_id, cycle in cycles.items()}
 
 
+def picks_for_push(commands):
+    """Associate push with the last pick still held by that arm."""
+    holding = {}
+    closing = set()
+    for command in commands:
+        arm = command.get('arm', 'single')
+        skill = command['skill_name']
+        if skill == 'pick':
+            holding[arm] = str(command['command_id'])
+        elif skill == 'push' and arm in holding:
+            closing.add(holding[arm])
+        elif skill in ('release', 'put'):
+            holding.pop(arm, None)
+    return closing
+
+
 def infer_operation_ids(commands):
     """Bind each interaction cycle to the corresponding visual operation."""
-    interactions = []
-    for index, command in enumerate(commands):
-        point_type = {'pick': 'grasp', 'put': 'place'}.get(command.get('skill_name'))
-        if point_type is not None:
-            interactions.append((index, str(command.get('parameters', {}).get('target')), point_type))
     result = {}
-    for bound, command in enumerate(commands):
-        target = str(command.get('parameters', {}).get('target'))
-        candidates = [(abs(bound - index), index, str(commands[index].get('command_id', index)))
-                      for index, other, _ in interactions if other == target]
-        if candidates:
-            result[str(command.get('command_id', bound))] = min(candidates)[2]
+    last = {}
+    for index, command in enumerate(commands):
+        key = str(command.get('command_id', index))
+        target = (command.get('arm', 'single'), str(command.get('parameters', {}).get('target')))
+        if command['skill_name'] in ('pick', 'put'):
+            last[target] = result[key] = key
+        elif command['skill_name'] == 'retreat' and target in last:
+            result[key] = last[target]
+    following = {}
+    for index in reversed(range(len(commands))):
+        command = commands[index]
+        key = str(command.get('command_id', index))
+        target = (command.get('arm', 'single'), str(command.get('parameters', {}).get('target')))
+        if command['skill_name'] in ('pick', 'put'):
+            following[target] = key
+        elif command['skill_name'] in ('approach', 'move_to') and target in following:
+            result[key] = following[target]
     return result
 
 

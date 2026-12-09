@@ -375,6 +375,7 @@ class SimPlatformFCLCollisionChecker:
         return result
 
     def _load_scene_objects(self) -> None:
+        from collision.assets.fixed_urdf import physics_object
         for obj in self.scene["objects"]:
             if not isinstance(obj, Mapping):
                 continue
@@ -384,6 +385,7 @@ class SimPlatformFCLCollisionChecker:
             if _component(obj, "RobotAttachment") is not None:
                 # Articulated attachment geometry is checked by GraspCollisionChecker.
                 continue
+            obj = physics_object(obj, self.asset_root or self.scene_file.parent)
             asset = _resolve_object_asset(obj, self.scene_file, self.asset_root)
             collider = _component(obj, "Collider") or {}
             entity = None

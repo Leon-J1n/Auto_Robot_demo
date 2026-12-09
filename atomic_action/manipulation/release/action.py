@@ -2,6 +2,7 @@
 from __future__ import annotations
 from typing import Any, Mapping
 
+
 class ReleaseAction:
     """Open the gripper without post-action validation."""
     def __init__(self, config: Mapping[str, Any] | None = None, *, robot_runtime: Any = None) -> None:
@@ -17,6 +18,7 @@ class ReleaseAction:
         if release.get('operation', 'release') != 'verify_only':
             from execution.config import gripper_settings
             speeds = gripper_settings(params)
-            controller.open(float(params.get('open_width', .08)), speed=float(speeds['open_speed']), timeout=float(request.get('constraints', {}).get('timeout', 30.0)))
+            open_width = params['open_width'] if 'open_width' in params else controller.maximum_width
+            controller.open(float(open_width), speed=float(speeds['open_speed']), timeout=float(request.get('constraints', {}).get('timeout', 30.0)))
         return {'success': True, 'status': 'completed', 'selection': {'release_strategy': 'default_release'}, 'release_result': {'holding': False}, 'error': None}
 

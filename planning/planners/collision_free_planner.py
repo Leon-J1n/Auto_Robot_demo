@@ -8,6 +8,8 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from execution.config import DEFAULT_MAX_JOINT_STEP_RAD
+
 from ..common.errors import PlanningError
 from .trajopt_optimizer import TrajOptOptimizer
 from ..constraints.arm_posture import preference_for, path_cost
@@ -340,7 +342,7 @@ class CollisionFreePlanner:
         initial_travel = current_travel = travel(points)
         deadline = time.perf_counter() + max(0.01, float(config.get("fixed_orientation_smoothing_time", 0.5)))
         radius = max(1e-5, float(config.get("fixed_orientation_smoothing_step", 0.005)))
-        limit = float(request["strategy_params"].get("max_joint_step", 0.4))
+        limit = float(request["strategy_params"].get("max_joint_step", DEFAULT_MAX_JOINT_STEP_RAD))
         for iteration in range(8):
             accepted = 0
             indices = range(1, len(points) - 1)
@@ -478,12 +480,12 @@ class CollisionFreePlanner:
                     {"position": point, "orientation": orientation}, seed=current,
                     backend=move_request["strategy_params"].get("ik_method", "auto"),
                     timeout=min(0.25, max(0.001, deadline - time.perf_counter())) if deadline is not None else 0.25,
-                    max_joint_step=float(move_request["strategy_params"].get("max_joint_step", 0.4)),
+                    max_joint_step=float(move_request["strategy_params"].get("max_joint_step", DEFAULT_MAX_JOINT_STEP_RAD)),
                 )
             except Exception:
                 return None
             candidate = np.asarray(solved.solution, dtype=float)
-            if np.max(np.abs(candidate - current)) > float(move_request["strategy_params"].get("max_joint_step", 0.4)):
+            if np.max(np.abs(candidate - current)) > float(move_request["strategy_params"].get("max_joint_step", DEFAULT_MAX_JOINT_STEP_RAD)):
                 return None
             if self.collision_checker.check_path([current, candidate], resolution=self.rrt_resolution_rad, safety_distance=safety_distance).in_collision:
                 return None

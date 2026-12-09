@@ -124,12 +124,12 @@
 先用 `approach`、`pick` 抓住抽屉把手，再执行直线 `pull` 拉开或 `push` 推回。推拉从当前实测末端位姿出发，保持末端朝向；动作成功后自动松开夹爪，因此下一次推拉前需要重新抓持。`pull` / `push` 不负责选择把手抓取点。
 
 ```json
-{"command_id": "3", "skill_name": "pull", "parameters": {"distance": 0.16}}
+{"command_id": "3", "skill_name": "pull", "parameters": {"distance": 0.15}}
 ```
 
 | 参数 | 必填 / 默认 | 含义 |
 | --- | --- | --- |
-| `distance` | 必填 | 直线运动距离，单位 m，必须大于 0 |
+| `distance` | 必填 | 正数，单位 m。用户省略距离时填写 0.15（15 厘米）；明确给出距离时按原值换算 |
 | `direction` | `pull` 为 `[0, 0, -1]`；`push` 为 `[0, 0, 1]` | 相对于运动开始时推拉坐标系的非零方向向量；显式指定时即为实际运动方向 |
 
 直线方向使用从资产标定得到的推拉坐标系：+Z 为 tool 原点指向夹爪闭合中心（`grasp_center`）的单位方向；+X 为抓取坐标 X 轴在垂直于 Z 的平面上的归一化投影；+Y = Z × X，构成右手坐标系。若抓取 X 与 Z 平行，则用抓取 Y 的投影确定 +Y，再计算 +X。该坐标系在运动开始时确定，`distance` 始终填正数。缺少闭合中心标定或其与 tool 原点重合时，直线推拉报错。圆弧使用世界坐标 `arc_center`、世界方向 `arc_axis` 和右手定则有符号角度 `angle_deg`，不接受 `frame` 或 `arc_center_offset`。推拉对象由前面的抓持确定，本条 command 无需填写 `target`。
@@ -196,8 +196,8 @@ approach(object) → pick(object) → lift_up(distance) → retreat(object)
 `drawer` 为抽屉的场景对象 ID。每次推拉前抓住把手；推拉成功后夹爪已松开，再执行 `retreat`。
 
 ```text
-approach(drawer) → pick(drawer) → pull(distance=0.12) → retreat(drawer)
-    → approach(drawer) → pick(drawer) → push(distance=0.12) → retreat(drawer) → move_to(home)
+approach(drawer) → pick(drawer) → pull(distance=0.15) → retreat(drawer)
+    → approach(drawer) → pick(drawer) → push(distance=0.15) → retreat(drawer) → move_to(home)
 ```
 
 这里的 ±Z 指推拉坐标系：+Z 沿 tool 原点指向夹爪闭合中心，方向随资产标定自动计算。

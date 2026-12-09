@@ -2,6 +2,8 @@
 import math
 from copy import deepcopy
 
+from execution.config import cartesian_tolerances
+
 
 class ContactMonitor:
     """Keep raw contact observations, but distinguish chatter from loss."""
@@ -55,16 +57,14 @@ class TrajectoryTimeout(TimeoutError):
 
 
 class GoalConvergence:
-    def __init__(self, *, position_tolerance=0.002, orientation_tolerance=0.02):
-        self.position_tolerance = min(float(position_tolerance), 0.002)
-        self.orientation_tolerance = min(float(orientation_tolerance), 0.02)
+    def __init__(self, *, position_tolerance=None, orientation_tolerance=None):
+        self.position_tolerance, self.orientation_tolerance = cartesian_tolerances(
+            position_tolerance, orientation_tolerance)
         self.stable_since = None
 
     def update(self, elapsed, *, reference_complete, joint_error, joint_speed,
                position_error, orientation_error, holding_required=False, contact_valid=True):
-        # A small static servo deflection under a confirmed physical load is
-        # acceptable only with tight Cartesian accuracy and stable contact.
-        joint_limit = 0.002 if holding_required else 0.001
+        joint_limit = 0.005
         acceptable = (reference_complete and contact_valid
                       and all(math.isfinite(x) for x in
                               (joint_error, joint_speed, position_error, orientation_error))

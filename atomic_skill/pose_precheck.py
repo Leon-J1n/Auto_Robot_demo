@@ -4,6 +4,17 @@ from time import perf_counter
 import numpy as np
 
 
+def permits_detour(request, params):
+    planning = request['planning']
+    return (planning['allow_replan'] and planning['mode'] != 'direct'
+            and planning['planner_type'] != 'direct'
+            and request['motion']['path_constraint'] != 'hard'
+            and request['motion']['path_type'] not in {'linear', 'circular'}
+            and params.get('planning_method') != 'linear'
+            and not params.get('keep_end_effector_orientation')
+            and not request['constraints']['keep_end_effector_orientation'])
+
+
 def ordered_distances(executor, distances, transform_for, *, preferred=None):
     distances = list(distances)
     if preferred is not None:

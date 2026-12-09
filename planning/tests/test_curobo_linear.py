@@ -54,7 +54,8 @@ class DeferredGraspTests(unittest.TestCase):
             checks.append(contact_target)
             return SimpleNamespace(in_collision=len(checks) == 1, contacts=[])
 
-        checker = SimpleNamespace(check_gripper_pose=precheck)
+        checker = SimpleNamespace(check_gripper_pose=precheck,
+                                  backend=SimpleNamespace(gripper_controller=SimpleNamespace(maximum_width=.085)))
         selected = ObjectLibraryGraspResolver.select_approach(resolved, checker)
         self.assertEqual(checks, [('Apple', 'apple')] * 2)
         self.assertEqual(selected['selected']['grasp_index'], 1)
@@ -365,6 +366,15 @@ class LinearBranchSearchTests(unittest.TestCase):
         np.testing.assert_allclose(result[:, 0], [0., -.1, 0.])
         self.assertEqual(calls, [(0, 0.), (1, .1), (1, -.1)])
         self.assertEqual(diagnostics, {'candidate_paths_tested': 2, 'ik_calls': 3})
+
+    def test_default_joint_step_is_inclusive_per_joint(self):
+        def plan(delta):
+            return search_ik_branches([0., 0.], 1, lambda index, previous: [[-1., delta]],
+                                      lambda path: path.copy())
+
+        np.testing.assert_allclose(plan(10.)[-1], [-1., 10.])
+        with self.assertRaisesRegex(RuntimeError, 'no continuous'):
+            plan(10.001)
 
     def test_rejects_large_joint_jump_even_for_successful_ik(self):
         result = search_ik_branches([0.], 1, lambda index, previous: [[1.], [.2]],

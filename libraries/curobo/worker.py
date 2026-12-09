@@ -38,6 +38,8 @@ if packages:
         os.environ['CUDA_PATH']=str(packages/'nvidia/cuda_nvrtc')
 sys.path.insert(0,str(PROJECT))
 sys.path.insert(0,str(PACKAGE/'source'))
+from execution.config import DEFAULT_MAX_JOINT_STEP_RAD, cartesian_tolerances
+
 PROTOCOL=sys.stdout
 sys.stdout=sys.stderr
 
@@ -133,6 +135,26 @@ class Engine:
         if planner is not None:
             planner.destroy()
 
+    def _cached_planner_for_request(self, key, required):
+        cached = self.planner_cache.get(key)
+        fits = cached is not None and all(
+            count <= cached.get('capacity', {}).get(kind, 0) for kind, count in required.items())
+        if self.defaults.get('planner_cache_size') == 1:
+            if fits and self.planner_key == key and cached['planner'] is self.planner:
+                # Linear IK may have been allocated during planning, after prepare().
+                cached['linear_batch_ik'] = self.linear_batch_ik
+                return cached
+            # In single-slot mode the cache only aliases the active resources.
+            # A failed prepare may also own a planner that was never cached.
+            self.planner_cache.clear()
+            self._destroy_planner_entry({'planner': self.planner, 'linear_batch_ik': self.linear_batch_ik})
+            self.planner = self.linear_batch_ik = self.attachment = self.planner_key = None
+            return None
+        if cached is not None and not fits:
+            self._destroy_planner_entry(self.planner_cache.pop(key))
+            return None
+        return cached
+
     def _trim_planner_cache(self):
         limit=self.defaults.get('planner_cache_size',2)
         if isinstance(limit,bool) or not isinstance(limit,int) or limit < 1:
@@ -199,10 +221,11 @@ class Engine:
         runtime.cuda_graphs=False
         planner=None
         try:
+            position_tolerance, orientation_tolerance = cartesian_tolerances()
             planner=MotionPlanner(MotionPlannerCfg.create(robot=model,
                 scene_model=Scene.create(world).get_collision_check_world(),
-                collision_cache=counts,position_tolerance=.02,
-                orientation_tolerance=.2,use_cuda_graph=False,num_trajopt_seeds=1))
+                collision_cache=counts,position_tolerance=position_tolerance,
+                orientation_tolerance=orientation_tolerance,use_cuda_graph=False,num_trajopt_seeds=1))
             self.warmup_pose_ik(planner, planner.default_joint_state.clone().unsqueeze(0))
             self.torch.cuda.synchronize()
         finally:
@@ -344,8 +367,9 @@ class Engine:
         self.cuda_graphs=graph_setting if is_runtime else True
         runtime.cuda_graphs=self.cuda_graphs
         margin=float(constraints.get('safety_distance',0.))
-        position_tolerance=float(constraints.get('position_tolerance',.005))
-        orientation_tolerance=float(constraints.get('orientation_tolerance',self.np.rad2deg(.05)))
+        angle = constraints.get('orientation_tolerance')
+        position_tolerance, orientation_tolerance = cartesian_tolerances(
+            constraints.get('position_tolerance'), self.np.deg2rad(angle) if angle is not None else None)
         self.compiled_policy = None
         if 'collision_policy' in converted:
             from libraries.curobo.policy import compile_policy
@@ -363,14 +387,7 @@ class Engine:
         live_arm = None
         if is_runtime and not converted.get('fixed_simulation_scene'):
             live_arm = (proxy.get('arm_model'), tuple(converted['active_names']))
-        cached=self.planner_cache.get(key)
-        if cached is not None and any(count>cached.get('capacity',{}).get(kind,0)
-                                      for kind,count in required.items()):
-            # Collision buffers have fixed capacity. Rebuild only this entry.
-            self.planner_cache.pop(key, None)
-            self._destroy_planner_entry(cached)
-            self.torch.cuda.empty_cache()
-            cached=None
+        cached=self._cached_planner_for_request(key, required)
         planner_reused=cached is not None
         if cached is not None:
             self._activate_cached_planner(key)
@@ -389,6 +406,8 @@ class Engine:
             self.assembly_key = converted['robot_key']
             import gc
             gc.collect()
+            if self.defaults.get('planner_cache_size') == 1:
+                self.torch.cuda.synchronize()
             self.torch.cuda.empty_cache()
             self.set_stage('robot_model')
             model,robot_path,settings=self.robot_config(converted,margin)
@@ -404,7 +423,7 @@ class Engine:
             # Native scene creation is also used for validation before the planner is built.
             world=Scene.create(converted['world']).get_collision_check_world()
             kwargs={'position_tolerance':position_tolerance,
-                    'orientation_tolerance':float(self.np.deg2rad(orientation_tolerance)),
+                    'orientation_tolerance':orientation_tolerance,
                     'use_cuda_graph':self.cuda_graphs}
             if self.compiled_policy is not None:
                 from itertools import combinations
@@ -810,7 +829,7 @@ class Engine:
         if backtrack_budget is not None and (type(backtrack_budget) is not int or backtrack_budget < 0):
             raise ValueError('linear_ik_backtrack_budget must be a nonnegative integer')
         initial=current_state.position[0].detach().cpu().numpy()
-        max_joint_step=float(strategy.get('max_joint_step',0.4))
+        max_joint_step=float(strategy.get('max_joint_step', DEFAULT_MAX_JOINT_STEP_RAD))
         def plan_target(index,branch_diagnostics):
             targets=interpolate_line(candidates[index])
             waypoints=[tool_goal(position,quaternion)

@@ -10,6 +10,8 @@ import xml.etree.ElementTree as ET
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from collision.assets.fixed_urdf import physics_object
+
 
 def component(obj, name):
     return next((c['properties'] for c in obj.get('components', [])
@@ -333,7 +335,7 @@ class SceneResourceCoordinator:
             if obj['object_id_in_scene'] in ids or obj['object_name_in_scene'] in obj_names:
                 raise ValueError('Duplicate scene object ID/name')
             ids.add(obj['object_id_in_scene']); obj_names.add(obj['object_name_in_scene'])
-            pose_matrix(obj)
+            pose_matrix(physics_object(obj, root))
             if component(obj, 'EndEffectorModelRef'):
                 raise ValueError('Articulated end effectors require a separate execution adapter')
             collider = component(obj, 'Collider')
@@ -389,7 +391,7 @@ class SceneResourceCoordinator:
             if obj is resources.robot_object:
                 continue
             name = obj['object_name_in_scene']
-            expected = pose_matrix(obj)
+            expected = pose_matrix(physics_object(obj, resources.asset_root))
             actual = state['objects'][name]
             if component(obj, 'ArticulatedModel') and getattr(checker, 'supports_articulated', False):
                 if not np.allclose(actual['position'], expected[:3, 3], atol=1e-8):
