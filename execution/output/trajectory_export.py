@@ -149,14 +149,14 @@ def _validate_samples(values: np.ndarray, track_type: int) -> None:
 
 
 def _command_segments(rows: list[Mapping[str, Any]], total_frames: int) -> list[tuple[int, int, int]]:
-    """Share one global frame interval per recorded command across all objects.
+    """Share each uninterrupted command interval across all objects.
 
     Step zero is initialization; positive steps follow command execution order.
     Command IDs may be arbitrary strings. Substeps never split a command.
     """
     boundaries = [(0, 0)]
     current = None
-    seen = set()
+    execution_step = 0
     previous_frame = -1
     for row in rows:
         frame = int(row.get('frame_index', 0))
@@ -168,10 +168,9 @@ def _command_segments(rows: list[Mapping[str, Any]], total_frames: int) -> list[
         if command == current:
             continue
         if command is not None:
-            if command in seen:
-                raise ValueError(f'Command {command!r} has non-contiguous execution frames')
-            seen.add(command)
-            step = len(seen)
+            # A command can resume after recovery actions with its original ID.
+            execution_step += 1
+            step = execution_step
         else:
             step = 0
         if frame == boundaries[-1][0]:
