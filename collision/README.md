@@ -73,7 +73,7 @@ CPU 和 GPU 规划都可加载，不与 `demo.run_demo --gpu` 的规划模式绑
 中指定 `backend`，支持一批任务分别选择不同后端。未指定或指定 `coacd`
 继续使用原算法和原 CoACD 缓存键。
 
-安装可选依赖：`.\.venv\Scripts\python.exe -m pip install -r requirements-collision-cuacd.txt`。
+安装 PyPI 版可执行 `.\.venv\Scripts\python.exe -m pip install cuacd==0.1.0`。
 要求 NVIDIA GPU/驱动及 Python >=3.10。PyPI 0.1.0 在本机 RTX 5060 Ti 的圆环
 分解中复现 CUDA 非法内存访问；本机改用上游提交
 `8aa697953cf00d97bd84af61c330dadc42f99383` 编译安装。该源码构建还需要

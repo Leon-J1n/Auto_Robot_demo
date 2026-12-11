@@ -24,7 +24,5 @@ PyYAML==6.0.3
 -r libraries/ikfast/requirements.txt
 -e libraries/ssik
 
-# Optional groups: requirements-dev.txt, requirements-ik-eaik.txt,
-# requirements-gpu-cu126.txt OR requirements-gpu-cu128.txt,
-# requirements-collision-cuacd.txt OR requirements-collision-cuacd-source.txt.
+# Optional test, IK, collision and GPU dependencies: see README.md.
 # Third-party service dependencies are installed separately; see services/README.md.

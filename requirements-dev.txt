@@ -1,3 +1,0 @@
-# Base runtime plus repository tests; GPU hardware tests remain optional.
--r requirements.txt
-pytest>=9,<10

@@ -35,7 +35,7 @@ def decomposition_version(backend):
         package_version = version(backend)
     except PackageNotFoundError as exc:
         if backend == 'cuacd':
-            raise RuntimeError('CuACD is unavailable; install requirements-collision-cuacd.txt') from exc
+            raise RuntimeError('CuACD is unavailable; see collision/README.md for installation') from exc
         raise
     if backend == 'coacd':
         return package_version
@@ -84,7 +84,7 @@ def _cuacd_hulls_in_process(mesh, settings, options):
     try:
         import cuacd
     except ImportError as exc:
-        raise RuntimeError('CuACD is unavailable; install requirements-collision-cuacd.txt') from exc
+        raise RuntimeError('CuACD is unavailable; see collision/README.md for installation') from exc
     center = mesh.bounds.mean(axis=0)
     unit = float(np.max(mesh.extents)) / 2
     if not np.isfinite(unit) or unit <= 0:

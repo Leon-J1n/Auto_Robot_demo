@@ -1,4 +1,4 @@
-# Shared cuRobo worker dependencies (not a standalone install entry).
+# Shared dependencies for the two CUDA profiles.
 # Install base requirements, then exactly one CUDA-specific requirements file.
 yourdfpy==0.0.58
 networkx==3.4.2
