@@ -162,7 +162,7 @@ class ObjectLibraryGraspResolver:
         raise error
 
     @staticmethod
-    def select(resolved, kin, checker, seed, *, safety_distance=.003, grasp_index=None, prefer_direct=False, candidate_validator=None):
+    def select(resolved, kin, checker, seed, *, safety_distance=.003, grasp_index=None, prefer_direct=False, candidate_validator=None, candidate_passes=None, candidate_bands=None):
         from planning.constraints.arm_posture import configuration_cost, preference_for
         options, rejected = [], []
         candidates = resolved['candidates']
@@ -215,22 +215,31 @@ class ObjectLibraryGraspResolver:
         collision_free = []
         had_collision_free = False
         closure_evidence = None
-        for option in options:
-            _, _, candidate, q, _ = option
-            hit = checker.check(q, safety_distance=safety_distance)
-            if hit.in_collision:
-                rejected.append({'grasp_index': candidate['grasp_index'], 'reason': 'goal_collision', 'contacts': hit.contacts})
-                continue
-            had_collision_free = True
-            if candidate_validator is not None:
-                evidence = candidate_validator(q, candidate)
-                if not evidence['success']:
-                    rejected.append({'grasp_index': candidate['grasp_index'],
-                                     'joint_positions': q.tolist(), **evidence})
+        # Each pass traverses the same ranked IK solutions before the next mode begins.
+        passes = candidate_passes or (candidate_validator,)
+        bands = candidate_bands if candidate_bands is not None else (None,) * len(passes)
+        from planning.constraints.arm_posture import large_joint_displacement
+        for candidate_validator, band in zip(passes, bands, strict=True):
+            for option in options:
+                _, _, candidate, q, _ = option
+                if band is not None and large_joint_displacement(q, seed) != band:
                     continue
-                closure_evidence = evidence
-            collision_free.append(option)
-            if candidate_validator is not None or not prefer_direct:
+                hit = checker.check(q, safety_distance=safety_distance)
+                if hit.in_collision:
+                    rejected.append({'grasp_index': candidate['grasp_index'], 'reason': 'goal_collision', 'contacts': hit.contacts})
+                    continue
+                had_collision_free = True
+                if candidate_validator is not None:
+                    evidence = candidate_validator(q, candidate)
+                    if not evidence['success']:
+                        rejected.append({'grasp_index': candidate['grasp_index'],
+                                         'joint_positions': q.tolist(), **evidence})
+                        continue
+                    closure_evidence = evidence
+                collision_free.append(option)
+                if candidate_validator is not None or not prefer_direct:
+                    break
+            if collision_free:
                 break
         if not collision_free and candidate_validator is not None and had_collision_free:
             error = GraspResolutionError('候选抓取位姿的几何或接触路径检查均未通过')

@@ -8,16 +8,39 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from atomic_action.motion.common.action import _MoveExecutor
-from atomic_action.motion.common.interaction import planning_failed_without_motion
-from atomic_skill.approach import PoseSearchExecutor
+from skills.atomic_action.motion.common.action import _MoveExecutor
+from skills.atomic_action.motion.common.interaction import planning_failed_without_motion
+from skills.atomic_skill.approach import PoseSearchExecutor
 from demo.run_demo import _print_command_timing, step_message
-from atomic_skill.runner import _planning_prepare
+from skills.atomic_skill.runner import _planning_prepare
 from planning.common.errors import PlanningError
 from planning.planners.curobo.collision_free import CollisionFreePlanner
 
 
 class SearchBudgetTests(unittest.TestCase):
+    def test_task_console_groups_timing_and_names_the_stroke_target(self):
+        from demo.run_demo import _TaskConsole, command_target_name
+        from skills.task_skill import expand_tasks
+        originals = [dict(command_id='4', skill_name='Close',
+                          parameters=dict(target=9, link='handle', distance=.15)),
+                     dict(command_id='5', skill_name='move_to', parameters=dict(target='home'))]
+        steps, handles, _, _ = expand_tasks(originals)
+        console = _TaskConsole(originals, steps, handles)
+        scene = {'objects': [dict(object_id_in_scene=9, object_name_in_scene='Drawer')]}
+        output = StringIO()
+        with redirect_stdout(output):
+            for step in steps:
+                console.start(step, scene)
+                console.finish(step, dict(command_id=step['command_id'], success=True, target_preparation_s=.25),
+                               command_target_name(step, scene), None, None, None)
+                if step == steps[0]:
+                    self.assertEqual(output.getvalue().splitlines(), [
+                        '[1/2] Close(Drawer)', 'success:  approach(Drawer)'])
+        self.assertEqual(output.getvalue().splitlines()[:7], [
+            '[1/2] Close(Drawer)', 'success:  approach(Drawer)',
+            'success:  pick(Drawer.handle)', 'success:  push(Drawer)', 'success:  retreat(Drawer)',
+            'timing|command=4|planning=1.000s', '[2/2] move_to(home)'])
+
     def setUp(self):
         self.now = 0.
         self.request = {
@@ -50,8 +73,8 @@ class SearchBudgetTests(unittest.TestCase):
 
     def test_target_preparation_excludes_request_wait_even_on_failure(self):
         row = {}
-        with patch('atomic_skill.runner.time.perf_counter', side_effect=[1., 9.]), \
-             patch('atomic_skill.runner.request_elapsed', side_effect=[2., 7.]):
+        with patch('skills.atomic_skill.runner.time.perf_counter', side_effect=[1., 9.]), \
+             patch('skills.atomic_skill.runner.request_elapsed', side_effect=[2., 7.]):
             with self.assertRaises(ValueError):
                 _planning_prepare(row, Mock(side_effect=ValueError('no candidate')))
         self.assertEqual(row['target_preparation_s'], 3.)
@@ -124,6 +147,29 @@ class SearchBudgetTests(unittest.TestCase):
     def path(self):
         return {'start': np.zeros(6), 'candidate_goals': [np.full(6, .1*i) for i in range(1, 5)]}
 
+    def test_short_detours_precede_direct_goal_at_nine_radians(self):
+        for detour_succeeds in (True, False):
+            with self.subTest(detour_succeeds=detour_succeeds):
+                action = self.action()
+                calls = []
+                def direct(points, **kwargs):
+                    distance = float(np.abs(points[-1]).sum())
+                    calls.append(('direct', distance))
+                    return SimpleNamespace(in_collision=distance < 9., contacts=[])
+                def detour(request, context, selection, path, error):
+                    calls.append(('rrt', float(np.abs(path['goal']).sum())))
+                    if not detour_succeeds:
+                        raise PlanningError('blocked', recoverable=True)
+                    return {'waypoints': path['joint_waypoints']}
+                action.collision_checker.check_path = direct
+                action.collision_free_planner = SimpleNamespace(planner_id='rrt')
+                action.direct_planner = SimpleNamespace(plan=lambda path, *_: {'waypoints': path['joint_waypoints']})
+                action._plan_collision_fallback = detour
+                path = {'start': np.zeros(6), 'candidate_goals': [np.full(6, 1.5), np.ones(6)]}
+                action._plan_joint_candidates(self.request, {}, {}, path)
+                expected = [('direct', 6.), ('rrt', 6.)]
+                self.assertEqual(calls, expected if detour_succeeds else expected + [('direct', 9.)])
+
     def test_cold_first_branch_gets_remaining_budget_not_one_quarter(self):
         action = self.action()
         calls = []
@@ -134,7 +180,7 @@ class SearchBudgetTests(unittest.TestCase):
             self.now += 3.
             return {'waypoints': [path['start'].tolist(), path['goal'].tolist()]}
         action._plan_collision_fallback = fallback
-        with patch('atomic_action.motion.common.action.time.perf_counter', side_effect=lambda: self.now):
+        with patch('skills.atomic_action.motion.common.action.time.perf_counter', side_effect=lambda: self.now):
             result = action._plan_joint_candidates(self.request, {}, {}, self.path())
         self.assertEqual(len(calls), 1)
         self.assertGreater(calls[0]['planning']['planning_time'], 9.)
@@ -165,7 +211,7 @@ class SearchBudgetTests(unittest.TestCase):
                                     code='TRAJECTORY_INVALID', recoverable=True, details=details)
             return {'waypoints': [path['start'].tolist(), path['goal'].tolist()]}
         action._plan_collision_fallback = fallback
-        with patch('atomic_action.motion.common.action.time.perf_counter', side_effect=lambda: self.now):
+        with patch('skills.atomic_action.motion.common.action.time.perf_counter', side_effect=lambda: self.now):
             result = action._plan_joint_candidates(self.request, {}, {}, self.path())
         failed = next(t for t in result['diagnostics']['configuration_selection']['candidate_timings']
                       if t.get('error_code') == 'TRAJECTORY_INVALID')
@@ -180,7 +226,7 @@ class SearchBudgetTests(unittest.TestCase):
                     'diagnostics': {'curobo': {'planner_reused': False},
                                     'planning_stages_s': {'preparation': 10.}}}
         action._plan_collision_fallback = fallback
-        with patch('atomic_action.motion.common.action.time.perf_counter', side_effect=lambda: self.now):
+        with patch('skills.atomic_action.motion.common.action.time.perf_counter', side_effect=lambda: self.now):
             result = action._plan_joint_candidates(self.request, {}, {}, self.path())
         stats = result['diagnostics']['configuration_selection']
         self.assertEqual(stats['initialization_s'], 10.)
@@ -205,7 +251,7 @@ class SearchBudgetTests(unittest.TestCase):
             self.now = 2.
             return {'waypoints': [path['start'].tolist(), path['goal'].tolist()]}
         action._plan_collision_fallback = late
-        with patch('atomic_action.motion.common.action.time.perf_counter', side_effect=lambda: self.now):
+        with patch('skills.atomic_action.motion.common.action.time.perf_counter', side_effect=lambda: self.now):
             with self.assertRaises(PlanningError) as caught:
                 action._plan_joint_candidates(request, {}, {}, self.path())
         self.assertEqual(caught.exception.code, 'PLANNING_TIMEOUT')
@@ -228,7 +274,7 @@ class SearchBudgetTests(unittest.TestCase):
             self.now += .6
             return {'success': False, 'error': {'failed_stage': 'planning', 'recoverable': True}}
         executor = self.executor(failed)
-        with patch('atomic_skill.approach.perf_counter', side_effect=lambda: self.now):
+        with patch('skills.atomic_skill.approach.perf_counter', side_effect=lambda: self.now):
             result = executor.run('approach', self.params())
         self.assertEqual(len(calls), 2)
         self.assertAlmostEqual(calls[0]['constraints']['timeout'], 1.)
@@ -245,13 +291,13 @@ class SearchBudgetTests(unittest.TestCase):
             self.now += .2
             return {'success': False, 'error': {'failed_stage': 'planning', 'recoverable': True}}
         executor = self.executor(failed)
-        with patch('atomic_skill.approach.perf_counter', side_effect=lambda: self.now):
+        with patch('skills.atomic_skill.approach.perf_counter', side_effect=lambda: self.now):
             executor.run('approach', self.params())
         self.assertEqual([req['planning']['mode'] for req in calls],
-                         ['direct'] * 3 + ['collision_free'] * 4)
-        self.assertAlmostEqual(calls[-1]['constraints']['timeout'], .8)
+                         ['collision_free'] * 4)
+        self.assertAlmostEqual(calls[-1]['constraints']['timeout'], 1.4)
 
-    def test_later_direct_candidate_preempts_detours_for_both_skills(self):
+    def test_approach_allows_joint_search_while_retreat_starts_linear(self):
         for skill in ('approach', 'retreat'):
             calls = []
             def move(request):
@@ -262,7 +308,8 @@ class SearchBudgetTests(unittest.TestCase):
                 'position': np.zeros(3), 'rotation_matrix': np.eye(3)}
             result = executor.run(skill, self.params())
             self.assertTrue(result['success'])
-            self.assertEqual([r['planning']['mode'] for r in calls], ['direct', 'direct'])
+            self.assertEqual([r['planning']['mode'] for r in calls],
+                             ['collision_free' if skill == 'approach' else 'direct'] * 2)
 
     def test_retreat_batch_fallback_uses_residual_budget_and_restores_contact_policy(self):
         calls = []
@@ -277,7 +324,7 @@ class SearchBudgetTests(unittest.TestCase):
         executor.checker = SimpleNamespace(allow_gripper_environment_contact=True)
         executor.backend.get_end_effector_pose = lambda: {
             'position': np.zeros(3), 'rotation_matrix': np.eye(3)}
-        with patch('atomic_skill.retreat.perf_counter', side_effect=lambda: self.now):
+        with patch('skills.atomic_skill.retreat.perf_counter', side_effect=lambda: self.now):
             result = executor.run('retreat', self.params())
         self.assertTrue(result['success'])
         self.assertAlmostEqual(result['successful_distance_m'], .095)

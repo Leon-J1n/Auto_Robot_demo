@@ -6,7 +6,7 @@
 
 边界规则：
 
-1. 请求描述“执行哪些技能、操作哪个场景对象”；技能实现位于 `atomic_skill` / `atomic_action`。
+1. 请求描述“执行哪些技能、操作哪个场景对象”；技能实现位于 `skills/task_skill/`、`skills/atomic_skill/` 和 `skills/atomic_action/`。
 2. 场景描述对象实例、初始位姿、机器人关节、夹爪安装关系及模型引用；机器人、夹爪和物体资产由 `services/object_library_server/data` 管理，不复制到请求目录。
 3. 资源装配与实际状态同步属于 `execution`，IK 属于 `kinematics`，路径搜索属于 `planning`，碰撞检查属于 `collision`。
 4. 输入文件与生成结果分开存放。`output/` 每次运行前清空，只保留本次结果；需要保留的场景或诊断应先复制到该目录之外。
@@ -31,7 +31,7 @@ commands.<id>.json + scene_file
         ↓ demo.run_demo
 SceneResourceCoordinator.resolve()
         ↓ 校验身份／版本，解析资产并装配机器人和夹爪
-atomic_skill → atomic_action → IK / planning / collision
+skills/task_skill → skills/atomic_skill → skills/atomic_action → IK / planning / collision
         ↓ 时间参数化轨迹与执行前验证
 MuJoCo execution → 实测关节、物体位姿与抓持状态
         ↓

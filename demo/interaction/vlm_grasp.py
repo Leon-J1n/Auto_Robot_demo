@@ -7,7 +7,7 @@ from time import perf_counter
 
 import numpy as np
 
-from atomic_action.perception.vlm_estimate import VLMPointEstimator
+from skills.atomic_action.perception.vlm_estimate import VLMPointEstimator
 from demo.interaction.object_library import (
     GraspResolutionError, ObjectLibraryGraspResolver,
     control_from_grasp_frame, model_id_for, rigid_pose, scene_object_by_id,
@@ -168,12 +168,13 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
         self.placement_rng = np.random.default_rng()
         self._placement_contexts = {}
         self.grasp_attempts = {}
+        self.handle_links = {}
         self.closing_grasps = set()
         self.operation_ids = {}
         self.operation_id = None
 
     def set_command_context(self, command_id):
-        self.operation_id = self.operation_ids.get(str(command_id))
+        self.operation_id = self.operation_ids.get(str(command_id), str(command_id) if str(command_id) in self.handle_links else None)
         self.point_type = self.command_point_types.get(str(command_id), 'grasp')
         self.place_cycle_id = (self.command_place_cycles.get(str(command_id), str(command_id))
                                if self.point_type == 'place' else None)
@@ -231,12 +232,15 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
         target = self._visual_target(target_id)
         if target is None or self.point_type != 'grasp':
             return False
-        if 'grasp_type' in target:
-            return target['grasp_type'] == 'handle'
         obj = scene_object_by_id(resources.scene, target_id)
-        return component(obj, 'Semantic').get('semantic_name', '').lower() == 'drawer'
+        return (target.get('grasp_type') == 'handle' or
+                component(obj, 'Semantic').get('semantic_name', '').lower() in {'drawer', 'cabinet'})
 
     def select(self, resolved, kin, checker, seed, **kwargs):
+        if resolved.get('visual_estimate', {}).get('drawer_opening'):
+            def search(point):
+                return super(VLMGraspResolver, self).select(point, kin, checker, seed, **kwargs)
+            return self._search_drawer_points(resolved, search)
         target = self._visual_target(resolved['target_id'])
         if target is not None and self.point_type == 'place' and resolved.get('placement_height_search_pending'):
             return self._select_place_height(resolved, kin, checker, seed, **kwargs)
@@ -264,7 +268,7 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                     raise
                 choice['placement_revalidation'] = recovery
                 return choice
-        if target is None or self.point_type != 'grasp':
+        if resolved.get('link') or target is None or self.point_type != 'grasp':
             return super().select(resolved, kin, checker, seed, **kwargs)
         if resolved.get('visual_estimate', {}).get('grasp_type') == 'handle':
             if kwargs.get('grasp_index') not in (None, 0):
@@ -517,7 +521,34 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                     'world_from_grasp': pose.tolist(), 'world_from_control': (pose @ calibration).tolist()})
         return candidates
 
+    def _search_drawer_points(self, resolved, search):
+        from demo.interaction.drawer_placement import nearby_release_points
+        attempts = []
+        for point in nearby_release_points(resolved):
+            try:
+                choice = search(point)
+            except GraspResolutionError as exc:
+                if getattr(exc, 'details', {}).get('recoverable') is False:
+                    raise
+                attempts.append(dict(point=point['visual_estimate']['world_point'],
+                                     height=point['visual_estimate']['placement_height_offset_m'],
+                                     error=getattr(exc, 'details', {}).get('error_code', str(exc))))
+                continue
+            choice['drawer_rejected_points'] = attempts
+            return choice
+        error = GraspResolutionError('抽屉候选放置位置和下降路径均不可行')
+        error.details = dict(error_code='PLACEMENT_POSE_INFEASIBLE', failed_stage='target_resolution',
+                             error_message=str(error), details={'attempts': attempts})
+        raise error
+
     def select_gpu_place(self, resolved, search):
+        if resolved['visual_estimate'].get('drawer_opening'):
+            def gpu_search(point):
+                choice, attempts = search(point)
+                if choice is None:
+                    raise GraspResolutionError(f'放置路径不可行: {attempts}')
+                return choice
+            return self._search_drawer_points(resolved, gpu_search)
         candidates = self._expanded_place_candidates(resolved)
         return self._choose_place_point({**resolved, 'candidates': candidates}, search)
 
@@ -772,9 +803,32 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                 set_status('Wrist refinement unavailable / using validated coarse grasp')
             return fallback
 
-    def _drawer_estimate(self, opening, candidate, target, resources, state):
-        held = (state.get('gripper') or {}).get('object_id')
-        transform = control_from_grasp_frame(resources)
+    def use_drawer_center(self, target_id, resources, error):
+        if self.point_type != 'place':
+            return False
+        name = scene_object_by_id(resources.scene, target_id)['object_name_in_scene']
+        previous = self.blackboard.visual_place_evidence(name) or {}
+        if (previous.get('position_source') != 'drawer_opening_rgbd'
+                or previous.get('placement_cycle_id') != self.place_cycle_id):
+            return False
+        from demo.interaction.drawer_placement import opened_drawer
+        opening = opened_drawer(self.backend, name)
+        estimate = opening.estimate(held_object_height_mm=previous['held_object_height_mm'])
+        pose = np.eye(4)
+        pose[:3, :3] = opening.downward_rotation
+        pose[:3, 3] = [estimate['world_point'][axis] for axis in 'xyz']
+        pose[2, 3] += estimate['placement_height_offset_m']
+        estimate.update(placement_cycle_id=self.place_cycle_id, placement_request=dict(self.place_parameters),
+                        held_object=previous['held_object'], placement_height_selected=True,
+                        target_point_world=dict(zip('xyz', pose[:3, 3].tolist())),
+                        placement_center_fallback={'used': True, 'trigger': 'vlm_point_infeasible',
+                            'previous_world_point': previous['world_point'], 'error_code': error.get('error_code')})
+        self.blackboard.remember_visual_place(name, pose, estimate)
+        return True
+
+    def _drawer_estimate(self, opening, candidate, target):
+        from demo.interaction.drawer_placement import DEFAULT_HELD_OBJECT_HEIGHT_MM
+        height_mm = self.place_parameters.get('held_object_height_mm', DEFAULT_HELD_OBJECT_HEIGHT_MM)
         try:
             if candidate is None:
                 frame = self.backend.get_camera_frame(target.get('camera_id', 'global'))
@@ -787,19 +841,35 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                 candidate = self._restore_crop_pixel(candidate, crop)
             observed = candidate['world_point']
             return {**candidate, 'rgbd_world_point': dict(observed),
-                    **opening.estimate(self.backend, held, transform, observed)}
+                    **opening.estimate(observed, held_object_height_mm=height_mm)}
         except Exception as exc:
-            # Geometry fallback uses the same drawer, grasp and collision policy.
-            estimate = opening.estimate(self.backend, held, transform)
+            estimate = opening.estimate(held_object_height_mm=height_mm)
             estimate['placement_center_fallback'] = {
                 'used': True, 'trigger': 'drawer_point_unavailable', 'reason': str(exc),
                 'vlm_error_type': type(exc).__name__}
             return estimate
 
     def resolve(self, target_id, resources, state, *, preflight=False):
+        link = self.handle_links.get(self.operation_id)
+        if link and self.point_type == 'grasp':
+            from demo.interaction.requests import body_name, _handle_pose
+            obj = scene_object_by_id(resources.scene, target_id)
+            name = obj['object_name_in_scene']
+            body = self.backend.object_ids[body_name(resources, {'target': target_id, 'link': link})]
+            center, _, quaternion = _handle_pose(self.backend, body)
+            link_pose = np.eye(4)
+            link_pose[:3, :3] = self.backend.data.xmat[body].reshape(3, 3)
+            link_pose[:3, 3] = self.backend.data.xpos[body]
+            grasp = link_pose @ rigid_pose(center, quaternion)
+            calibration = control_from_grasp_frame(resources)
+            candidate = {'grasp_index': 0, 'pose_source': 'model_handle', 'world_from_grasp': grasp.tolist(),
+                         'world_from_control': (grasp @ np.linalg.inv(calibration)).tolist()}
+            return {'target_id': target_id, 'target_name': name, 'model_id': model_id_for(obj),
+                    'model_name': name, 'link': link, 'control_from_grasp': calibration.tolist(),
+                    'candidates': [candidate], 'blackboard_revision': self.blackboard.revision}
         target = self._visual_target(target_id)
         if target is None:
-            return super().resolve(target_id, resources, state)
+            raise GraspResolutionError(f'目标 {target_id} 缺少位姿解析配置')
         obj = scene_object_by_id(resources.scene, target_id)
         name = obj['object_name_in_scene']
         self.blackboard.observe(state)
@@ -808,6 +878,8 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
         object_pose = self.blackboard.require_pose(name)
         point_type = target['point_type']
         handle = self.is_visual_handle(target_id, resources)
+        if point_type == 'grasp' and handle and not link:
+            raise GraspResolutionError('抽屉或柜门把手抓取必须在 command.parameters.link 中指定模型 link')
         anchor_frame = name + '__' + target['link'] if target.get('link') else name
         if target.get('link'):
             self.blackboard.require_pose(anchor_frame)
@@ -876,13 +948,13 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
             visual_started = perf_counter()
             try:
                 if opening is not None:
-                    estimate = self._drawer_estimate(opening, candidate_estimate, target, resources, state)
+                    estimate = self._drawer_estimate(opening, candidate_estimate, target)
                 elif candidate_estimate is not None:
                     estimate = candidate_estimate
                     if region is not None:
                         validate_relative_point(estimate, region)
                 elif point_type == 'grasp':
-                    estimate, _ = locate(self, name, target, target_id=target_id, handle=handle,
+                    estimate, _ = locate(self, name, target, target_id=target_id, handle=False,
                                          camera_id=target.get('camera_id', 'global'))
                 elif vertical_place:
                     estimate = {'point_type': 'place',
@@ -894,7 +966,7 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                     validate_relative_point(estimate, region)
                 else:
                     estimate = self.estimator.estimate_frame(frame,
-                        point_type='vertical' if handle else point_type,
+                        point_type=point_type,
                         target=target.get('target_description', name.lower()))
                 if placement_bounds is not None:
                     _check_placement_xy(estimate, object_pose, placement_bounds)
@@ -932,17 +1004,8 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                     estimate['relative_placement'] = deepcopy(region)
             grasp = np.eye(4)
             if point_type == 'grasp':
-                if handle:
-                    from demo.interaction.vertical_grasp import estimate_vertical_grasp
-                    metadata = self.blackboard.model(self.client, model_id)
-                    lower, upper = _model_bounds(metadata)
-                    estimate.update(estimate_vertical_grasp(
-                        estimate['world_point'], object_pose, lower, upper))
-                    grasp[:3, :3] = np.asarray(estimate['grasp_rotation_world'], dtype=float)
-                    estimate['anchor_frame'] = anchor_frame
-                else:
-                    grasp[:3, :3], orientation = _downward_grasp_rotation(estimate)
-                    estimate.update(orientation)
+                grasp[:3, :3], orientation = _downward_grasp_rotation(estimate)
+                estimate.update(orientation)
             else:
                 # Placement remains vertical; only grasp yaw follows the RGB-D reference axis.
                 grasp[:3, :3] = opening.downward_rotation if opening is not None else _DOWNWARD_PLACE_ROTATION
@@ -951,22 +1014,23 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                 # Cache the surface anchor; depth is selected later by ordered feasibility checks.
                 grasp[:3, 3] = surface_point
                 shallow = estimate.get('grasp_shallow_offset_m', 0.)
-                depths = [-shallow] if handle else [round(depth - shallow, 6) for depth in GRASP_DEPTHS_M]
+                depths = [round(depth - shallow, 6) for depth in GRASP_DEPTHS_M]
                 estimate.update(depth_selected=False, grasp_depth_candidates_m=depths,
-                                depth_search_enabled=not handle)
+                                depth_search_enabled=True)
             else:
                 gripper = state.get('gripper') or {}
                 held_name = gripper.get('object_id')
                 if not preflight and (not gripper.get('holding') or not held_name):
                     raise GraspResolutionError('VLM placement requires a confirmed held object')
-                heights = ([0.] if vertical_place else
-                           _placement_heights(estimate))
                 if region is None and not vertical_place and opening is None:
                     _anchor_to_aabb_top(estimate, object_pose, placement_bounds)
                 surface_point = np.array([estimate['world_point'][axis] for axis in 'xyz'], dtype=float)
                 grasp[:3, 3] = surface_point
-                estimate.update(held_object=held_name, placement_height_selected=False,
-                                placement_height_candidates_m=list(heights))
+                estimate.update(held_object=held_name, placement_height_selected=opening is not None)
+                if opening is not None:
+                    grasp[2, 3] += estimate['placement_height_offset_m']
+                else:
+                    estimate['placement_height_candidates_m'] = [0.] if vertical_place else list(_placement_heights(estimate))
             estimate['target_point_world'] = {
                 axis: float(grasp[index, 3]) for index, axis in enumerate('xyz')}
             if point_type == 'grasp':
@@ -1031,8 +1095,8 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
             'control_from_grasp': transform.tolist(),
             'blackboard_revision': self.blackboard.revision,
             'candidates': candidates,
-            'depth_search_pending': pending and not handle,
-            'fixed_grasp_validation_pending': pending and handle,
+            'depth_search_pending': pending,
+            'fixed_grasp_validation_pending': False,
             'placement_height_search_pending': placement_pending,
             'depth_search_move_defaults': resources.scene.get('move_defaults', {}),
             'visual_estimate': evidence,

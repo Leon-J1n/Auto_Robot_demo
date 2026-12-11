@@ -33,8 +33,8 @@ def main():
     from planning import DirectPlanner
     from services.object_library import ObjectLibraryClient, LocalObjectLibraryService
     from demo.interaction.object_library import ObjectLibraryGraspResolver
-    from atomic_action.motion.common.interaction import DemoInteractionMove
-    from atomic_skill.pick import DemoInteractionPick
+    from skills.atomic_action.motion.common.interaction import DemoInteractionMove
+    from skills.atomic_skill.pick import DemoInteractionPick
     from demo.run_demo import run
 
     bootstrap = time.perf_counter() - started

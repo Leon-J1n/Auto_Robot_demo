@@ -67,8 +67,8 @@ def floor_fallback_candidates(resolved, checker, seed, *, safety_distance=.003):
 
 def validate_depth_candidate(resolved, candidate, joints, kin, checker, seed, safety_distance):
     """Check static open geometry first, then the grasp-axis contact path."""
-    from atomic_action.motion.common.interaction import pose_request
-    from atomic_action.motion.common.utils.validation import validate_move_request
+    from skills.atomic_action.motion.common.interaction import pose_request
+    from skills.atomic_action.motion.common.utils.validation import validate_move_request
     from planning import PickContactPlanner
     from demo.interaction.table_clearance import table_floor, validate_grasp_geometry
 

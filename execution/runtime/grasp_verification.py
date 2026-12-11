@@ -25,6 +25,9 @@ def _verify_command_grasp(backend, row):
         getattr(controller, '_holding', False)))
     if not holding:
         return row
+    payload = dict(payload)
+    if not payload.get('object_id'):
+        payload['object_id'] = getattr(controller, 'held_name', None)
     cause = None
     # Relative displacement/rotation remain diagnostics, not failure criteria.
     if payload.get('contact_lost'):

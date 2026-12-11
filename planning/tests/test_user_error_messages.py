@@ -43,6 +43,7 @@ class UserErrorMessagesTests(unittest.TestCase):
         self.assertIn('目标位置与周围环境冲突', self.message('TARGET_POSE_COLLISION'))
         self.assertIn('未能找到可用的目标位置', self.message('PLACEMENT_HEIGHT_SEARCH_FAILED'))
         self.assertIn('目标路径受阻', self.message('COLLISION_DETECTED'))
+        self.assertIn('规划超时', self.message('PLANNING_TIMEOUT', failed_stage='target_resolution'))
         self.assertIn('机械臂未能到达目标位置', self.message('EXECUTION_TIMEOUT'))
 
 

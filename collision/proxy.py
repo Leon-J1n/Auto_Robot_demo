@@ -928,6 +928,76 @@ class PlanningProxy:
                     'waypoint_index': int(row)})
         return points
 
+    def check_straight_execution_path(self, waypoints, *, resolution, safety_distance):
+        """Certify blocks of dense collinear samples; recheck uncertain samples normally."""
+        import mujoco
+        points = self._validate(np.asarray(waypoints, dtype=float), resolution, safety_distance)
+        runtime = self.checker.backend
+        def ordinary(path):
+            return self.check_path(path, resolution=resolution, safety_distance=safety_distance)
+        if (len(points) < 32 or runtime.gripper_controller.held_name or self.lift_bounds
+                or getattr(self.checker, 'sliding_support', None) is not None):
+            return ordinary(points)
+        delta = points[-1] - points[0]
+        axis = np.argmax(np.abs(delta))
+        if abs(delta[axis]) < 1.e-12:
+            return ordinary(points)
+        u = (points[:, axis] - points[0, axis]) / delta[axis]
+        if (np.any(np.diff(u) < -1.e-12) or np.max(np.abs(np.diff(points, axis=0))) > resolution
+                or np.max(np.abs(points - (points[0] + u[:, None] * delta))) > 1.e-10):
+            return ordinary(points)
+
+        self.prepare(dict(safety_distance=safety_distance))
+        model = runtime.model
+        pairs = [(a, b, limit) for (a, b), limit in self.source_limits.items()
+                 if a < b and np.isfinite(limit)]
+        probe = mujoco.MjData(model)
+        probe.qpos[:] = runtime.data.qpos
+        probe.mocap_pos[:] = runtime.data.mocap_pos
+        probe.mocap_quat[:] = runtime.data.mocap_quat
+        minimum = float('inf')
+        if pairs:
+            aa, bb = np.asarray([(a, b) for a, b, _ in pairs], dtype=int).T
+            limits = np.asarray([limit for _, _, limit in pairs])
+            radii = model.geom_rbound
+            unbounded = (model.geom_type == mujoco.mjtGeom.mjGEOM_PLANE) | (radii <= 0)
+            for offset in range(0, len(points), 32):
+                block = points[offset:offset + 32]
+                positions, rotations = [], []
+                for q in block:
+                    probe.qpos[runtime.qpos_indices] = q
+                    mujoco.mj_kinematics(model, probe)
+                    positions.append(probe.geom_xpos.copy())
+                    rotations.append(probe.geom_xmat.copy())
+                # The last sample is the anchor. Translation plus the Frobenius
+                # norm of the rotation difference times enclosing radius bounds
+                # the displacement of every surface point at each original sample.
+                translation = np.linalg.norm(positions - probe.geom_xpos, axis=2)
+                rotation = np.linalg.norm(rotations - probe.geom_xmat, axis=2)
+                moved = np.max(translation + rotation * radii, axis=0)
+                moved[unbounded & np.any(rotation > 0, axis=0)] = np.inf
+                bound = moved[aa] + moved[bb]
+                gap = np.linalg.norm(probe.geom_xpos[aa] - probe.geom_xpos[bb], axis=1) - radii[aa] - radii[bb]
+                gap[unbounded[aa] | unbounded[bb]] = -np.inf
+                lower = gap - bound
+                for j in np.flatnonzero(lower <= limits + 1.e-8):
+                    if not np.isfinite(bound[j]):
+                        break
+                    cutoff = max(.005, limits[j] + bound[j] + .001)
+                    exact = mujoco.mj_geomDistance(model, probe, aa[j], bb[j], cutoff, None)
+                    lower[j] = exact - bound[j]
+                    if lower[j] <= limits[j] + 1.e-8:
+                        break
+                if np.any(lower <= limits + 1.e-8):
+                    result = ordinary(block)
+                    if result.in_collision:
+                        return result
+                    minimum = min(minimum, result.minimum_distance)
+                else:
+                    minimum = min(minimum, float(lower.min()))
+        self._assert_current()
+        return CollisionResult(False, minimum, ())
+
     def check_path(self, waypoints, *, resolution=.05, safety_distance=0., allowed_geom_ids=None):
         points = self._validate(np.asarray(waypoints, dtype=float), resolution, safety_distance)
         self.prepare(dict(safety_distance=safety_distance), allowed_geom_ids=allowed_geom_ids)

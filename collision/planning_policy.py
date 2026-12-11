@@ -14,6 +14,10 @@ import numpy as np
 from demo.interaction.carrying_safety import payload_pair_limit
 
 
+FINGER_PAD_BODIES = frozenset(f'robotiq_2f85_{side}_{part}'
+                             for side in ('left', 'right') for part in ('pad', 'silicone_pad'))
+
+
 def planning_signature(runtime, checker, *, include_state=True, include_proxy_bounds=True) -> str:
     """Hash exact validation state, or reusable model/policy inputs only.
 
@@ -43,7 +47,7 @@ def planning_signature(runtime, checker, *, include_state=True, include_proxy_bo
                 '_lift_clearance_pairs', '_lift_ignored_payload_geoms', 'allowed_target_names',
                 '_physical_closure_target', '_ignore_collisions', 'excluded', 'adjacent',
                 '_arm_environment_geom_pairs', '_arm_link_names',
-                'carrying_safety_distance',
+                'carrying_safety_distance', 'put_payload_contacts',
                 'geoms', 'tool_geoms', 'robot_bodies', 'dynamic_names', 'body_names',
                 '_lift_ignored_payload_names', 'tcp_site_id')),
             (runtime, ('base_id', 'joint_ids', 'qpos_indices', 'joint_names', 'joint_limits', 'object_ids'))):
@@ -85,8 +89,10 @@ def _pair_topology(checker):
                          or tuple(sorted((x, y))) in excluded)
     rigid = (ba == bb) | ((robot_a & robot_b) & ((welds[i] == welds[j]) |
                      np.array([relation[x, y] for x, y in zip(ba, bb)])))
-    result = (a, b, ba, bb, robot_a, robot_b, rigid,
-              robot_a & robot_b & gripper[ba] & gripper[bb])
+    pads = np.array([name in FINGER_PAD_BODIES for name in checker.body_names])
+    exempt = ((robot_a & robot_b & gripper[ba] & gripper[bb])
+              | (robot_a & pads[ba] & ~robot_b) | (robot_b & pads[bb] & ~robot_a))
+    result = (a, b, ba, bb, robot_a, robot_b, rigid, exempt)
     checker._frozen_pair_topology = (key, result)
     return result
 
@@ -215,7 +221,7 @@ def freeze_policy(checker, joints, safety_distance: float, *, avoid_collision: b
         pair = frozenset((a, b))
         limit = payload_pair_limit(safety_distance, getattr(checker, 'carrying_safety_distance', 0.),
                                    int(first_body), int(second_body), attached_bodies, checker.robot_bodies,
-                                   support=articulated.get(pair, False))
+                                   support=articulated.get(pair, False), put=getattr(checker, 'put_payload_contacts', False))
         if limit != float(safety_distance):
             base_thresholds.append([a, b, limit])
         initial = getattr(checker, '_lift_clearance_pairs', {}).get(pair)

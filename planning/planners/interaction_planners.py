@@ -14,7 +14,7 @@ from kinematics import IKError
 from planning.planners.direct_planner import DirectPlanner
 from planning.common.errors import PlanningError
 from planning.constraints.arm_posture import configuration_cost
-from atomic_action.motion.common.strategies import LinearMove
+from skills.atomic_action.motion.common.strategies import LinearMove
 
 
 def search_distances(params, *, minimum=0.03, maximum=0.10, step=0.005, label="pose"):

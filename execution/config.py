@@ -8,6 +8,7 @@ from pathlib import Path
 DEFAULT_MAX_JOINT_STEP_RAD = 10.0
 GLOBAL_CONFIG_PATH = Path(__file__).resolve().parents[1] / 'config' / 'global.json'
 _KEYS = {'motion': {'velocity_scale', 'acceleration_scale'},
+         'execution': {'joint_tolerance_rad'},
          'trajectory': {'fps', 'pause_seconds'},
          'planning': {'ik_validation', 'collision_validation', 'collision_free', 'linear_sampling'},
          'gripper': {'open_speed', 'close_speed', 'grasp_force', 'hold_force', 'maximum_force'}}
@@ -47,14 +48,18 @@ def validate_config(config, *, partial=False):
                 raise ValueError('trajectory.fps must be a positive integer')
             if key == 'pause_seconds' and value < 0:
                 raise ValueError('trajectory.pause_seconds must be nonnegative')
-            if section == 'gripper' and value <= 0:
-                raise ValueError(f'gripper.{key} must be positive')
+            if section in ('gripper', 'execution') and value <= 0:
+                raise ValueError(f'{section}.{key} must be positive')
     return deepcopy(config)
 
 
 def load_global_config():
     # Do not cache across runs: editing the file takes effect on the next run.
     return validate_config(json.loads(GLOBAL_CONFIG_PATH.read_text(encoding='utf-8')))
+
+
+def joint_goal_tolerance():
+    return load_global_config()['execution']['joint_tolerance_rad']
 
 
 def cartesian_tolerances(position_m=None, orientation_rad=None):

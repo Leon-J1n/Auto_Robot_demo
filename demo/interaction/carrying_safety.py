@@ -3,11 +3,25 @@
 
 import math
 from copy import deepcopy
+from contextlib import contextmanager
 
 # Match the ordinary 3 mm planning clearance while a payload is attached.
 # Negative values remain available only when explicitly requested for a
 # reviewed asset-specific case.
 DEFAULT_CARRYING_SAFETY_DISTANCE = 0.003
+
+
+PUT_PAYLOAD_LIMIT_M = -.003
+
+
+@contextmanager
+def put_payload_contacts(checker):
+    previous = getattr(checker, 'put_payload_contacts', False)
+    checker.put_payload_contacts = True
+    try:
+        yield
+    finally:
+        checker.put_payload_contacts = previous
 
 
 def split_carrying_safety(request):
@@ -19,23 +33,25 @@ def split_carrying_safety(request):
     return result, float(value)
 
 
-def payload_safety_distance(requested, held_name, carrying_distance=DEFAULT_CARRYING_SAFETY_DISTANCE):
+def payload_safety_distance(requested, held_name, carrying_distance=DEFAULT_CARRYING_SAFETY_DISTANCE, *, put=False):
     """Positive-margin planning applies signed payload/environment clearance.
 
     Zero-margin execution checks retain their actual-contact semantics.
     """
     requested = float(requested)
+    if held_name and put:
+        return PUT_PAYLOAD_LIMIT_M
     if held_name and requested > 0:
         return float(carrying_distance) if carrying_distance < 0 else max(requested, carrying_distance)
     return requested
 
 
-def payload_pair_limit(requested, carrying_distance, first, second, payload_bodies, robot_bodies, *, support=False):
+def payload_pair_limit(requested, carrying_distance, first, second, payload_bodies, robot_bodies, *, support=False, put=False):
     """Apply carrying clearance only between the payload and external world."""
     limit = -.001 if support else float(requested)
     external = ((first in payload_bodies and second not in payload_bodies and second not in robot_bodies)
                 or (second in payload_bodies and first not in payload_bodies and first not in robot_bodies))
-    if external and requested > 0:
-        payload_limit = payload_safety_distance(requested, True, carrying_distance)
+    if external and (requested > 0 or put):
+        payload_limit = payload_safety_distance(requested, True, carrying_distance, put=put)
         return min(limit, payload_limit) if support else payload_limit
     return limit

@@ -368,6 +368,18 @@ class ProxyQueryTests(unittest.TestCase):
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
 
+    def test_straight_execution_checks_interior_grazing_sample(self):
+        points = np.zeros((101, 6))
+        points[:, 0] = np.linspace(-.1, .1, len(points))
+        # At the interior angle zero the sphere is 2.981 mm from the box.
+        for gap, expected in ((.002981, True), (.0032, False)):
+            self.runtime.model.body_pos[self.runtime.model.body('obstacle').id] = [1.10 + gap, 0, 0]
+            mujoco.mj_kinematics(self.runtime.model, self.runtime.data)
+            baseline = self.proxy.check_path(points, resolution=.01, safety_distance=.003)
+            actual = self.proxy.check_straight_execution_path(points, resolution=.01, safety_distance=.003)
+            self.assertEqual(baseline.in_collision, expected)
+            self.assertEqual(actual.in_collision, expected)
+
     def raw(self, width=None, margin=.003):
         model,data=self.runtime.model,self.runtime.data
         mujoco.mj_kinematics(model,data)

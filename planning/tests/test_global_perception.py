@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from atomic_action.perception.vlm_estimate.estimator import VLMPointEstimator
+from skills.atomic_action.perception.vlm_estimate.estimator import VLMPointEstimator
 from demo.interaction.global_perception import current_candidate
 from demo.interaction.object_library import GraspResolutionError
 from demo.interaction.relative_placement import validate_relative_point

@@ -25,7 +25,13 @@ def placement_parameters(parameters):
         raise ValueError('put.distance_m 必须为大于或等于 0 的有限数值，单位 m')
     if relation == 'at' and distance != 0:
         raise ValueError('put 指定 distance_m 时必须同时指定非 at 的 relation')
-    return {'relation': relation, 'distance_m': float(distance)}
+    result = {'relation': relation, 'distance_m': float(distance)}
+    if 'held_object_height_mm' in parameters:
+        height = parameters['held_object_height_mm']
+        if isinstance(height, bool) or not isinstance(height, (int, float)) or not np.isfinite(height) or height < 0:
+            raise ValueError('put.held_object_height_mm 必须为大于或等于 0 的有限数值，单位 mm')
+        result['held_object_height_mm'] = float(height)
+    return result
 
 
 def relative_region(request, object_pose, lower, upper, resources):

@@ -4,7 +4,7 @@ from dataclasses import replace
 import mujoco
 import numpy as np
 
-from atomic_action.perception.vlm_estimate.depth import InvalidPointDepth
+from skills.atomic_action.perception.vlm_estimate.depth import InvalidPointDepth
 from demo.interaction.object_library import GraspResolutionError
 
 MAX_PERCEPTION_ATTEMPTS = 3
@@ -95,8 +95,10 @@ def locate(resolver, name, target, *, target_id, handle, camera_id, wrist=False)
         if not mask.any():
             if valid_point_without_axis is not None:
                 break
-            raise localization_error('当前相机中未找到目标把手的可验证深度' if handle else
-                                     '当前相机中未找到目标物体的可验证深度', attempts)
+            error = localization_error('当前相机中未找到目标把手的可验证深度' if handle else
+                                       '当前相机中未找到目标物体的可验证深度', attempts)
+            error.details['target_visible'] = False
+            raise error
         # Preserve context on the first handle observation, then narrow the view.
         origin = None
         view = frame

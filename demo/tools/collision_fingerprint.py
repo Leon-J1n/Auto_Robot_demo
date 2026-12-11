@@ -194,7 +194,7 @@ def build_report(commands, output, asset_root, cache_root):
     source_paths = ["collision/assets/mesh.py", "collision/assets/robot_visual.py",
                     "collision/proxy.py", "collision/planning_policy.py", "collision/mounting.py",
                     "collision/backends/simplatform_fcl.py", "execution/backends/mujoco/scene_compiler.py",
-                    "planning/planners/collision_free_planner.py", "atomic_action/motion/common/action.py"]
+                    "planning/planners/collision_free_planner.py", "skills/atomic_action/motion/common/action.py"]
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
     return {"schema_version": 1, "git_commit": git.stdout.strip(),
             "environment": {"python": platform.python_version(), "platform": platform.platform()},

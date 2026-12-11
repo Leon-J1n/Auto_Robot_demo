@@ -52,6 +52,10 @@ def user_error(error, *, target_name=None, fallback='操作未能完成，请检
     evidence = evidence if isinstance(evidence, dict) else {}
     target = target_name if target_name not in (None, 'None', '') else '目标物体'
     target = error.get('target_name') or details.get('target_name') or target
+    if code == 'PAYLOAD_NOT_FOUND':
+        return '抓取物丢失', f'恢复次数已用完，重新感知时未找到 {target}。'
+    if code == 'PAYLOAD_REGRASP_FAILED':
+        return '抓取失败', f'恢复次数已用完，未能重新稳定抓持 {target}。'
     if code == 'GRIPPER_OPENING_TIMEOUT' or (
             not code and error.get('error_message') == 'Gripper opening timed out'):
         return '夹爪操作', '夹爪张开超时，请检查夹爪是否受阻或设备状态。'
@@ -89,7 +93,9 @@ def user_error(error, *, target_name=None, fallback='操作未能完成，请检
         if code == 'PATH_CONSTRAINT_INFEASIBLE' and list(_contacts(error)):
             return '机械臂运动', '目标路径受阻，机械臂无法安全移动。'
         return '机械臂运动', '无法规划出合适的机械臂姿态，请调整目标位置或方向。'
-    if code in {'COLLISION_DETECTED', 'PATH_NOT_FOUND', 'PLANNING_FAILED', 'PLANNING_TIMEOUT',
+    if code == 'PLANNING_TIMEOUT':
+        return '机械臂运动', '规划超时，在时限内未找到可执行的轨迹。'
+    if code in {'COLLISION_DETECTED', 'PATH_NOT_FOUND', 'PLANNING_FAILED',
                 'CONTACT_PATH_COLLISION', 'CONTACT_PATH_PLANNING_FAILED', 'JOINT_CONFIGURATION_SEARCH_FAILED'}:
         return '机械臂运动', '目标路径受阻，机械臂无法安全移动。'
     if code in {'EXECUTION_FAILED', 'EXECUTION_TIMEOUT', 'ACTUATOR_TRACKING_FAILED',

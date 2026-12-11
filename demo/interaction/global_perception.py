@@ -33,6 +33,8 @@ def prepare(resolver, commands, resources):
             continue
         params = command['parameters']
         key = str(command['command_id'])
+        if key in getattr(resolver, 'handle_links', {}):
+            continue
         kind = 'grasp' if skill == 'pick' else 'place'
         obj = scene_object_by_id(resources.scene, params['target'])
         name = obj['object_name_in_scene']
@@ -40,6 +42,8 @@ def prepare(resolver, commands, resources):
         target = resolver._visual_target(params['target'], kind)
         if target is None:
             continue
+        if kind == 'grasp' and resolver.is_visual_handle(params['target'], resources):
+            continue  # Handle localization requires an explicit model link.
         if target.get('camera_id', 'global') != 'global':
             continue
         anchor = name + '__' + target['link'] if target.get('link') else name
@@ -63,14 +67,13 @@ def prepare(resolver, commands, resources):
         if hint is None:
             continue
         if kind == 'grasp':
-            handle = resolver.is_visual_handle(params['target'], resources)
             try:
-                mask = target_mask(backend, frame, name, target, handle=handle, closing=key in resolver.closing_grasps,
+                mask = target_mask(backend, frame, name, target, handle=False, closing=key in resolver.closing_grasps,
                                    labels=labels)
             except GraspResolutionError as exc:
                 deferred[key] = str(exc)
                 continue
-            grasp_masks[key] = mask, handle
+            grasp_masks[key] = mask
         operations.append(dict(command_id=key, point_type=kind, target=target.get('target_description', anchor),
                                hint_xy=hint, **relation))
         contexts[key] = (name, anchor, body, region)
@@ -86,9 +89,9 @@ def prepare(resolver, commands, resources):
         if key in grasp_masks:
             record = resolver.grasp_attempts[key][-1]
             record.update(pixel=estimate['pixel'], world_point=estimate['world_point'], depth_m=estimate['depth_m'])
-            mask, handle = grasp_masks[key]
+            mask = grasp_masks[key]
             if not mask[v, u] or (estimate.get('confidence') is not None and estimate['confidence'] < .5):
-                record['reason'] = '全局抓取点未通过目标把手归属校验' if handle else '全局抓取点未通过目标归属校验'
+                record['reason'] = '全局抓取点未通过目标归属校验'
                 deferred[key] = record['reason']
                 continue
             record.pop('reason', None)

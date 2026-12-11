@@ -48,22 +48,22 @@
 | `run_demo.py` | 场景执行入口、状态同步、报告、窗口管理；分派任务模块 |
 | `task_commands/converter.py` | 命令转换类及参数合并工具 |
 | `object_library.py` | OLS 查询、位姿换算和抓取选解 |
-| `atomic_skill/runner.py` | `move`、`pick`、`put`、`grasp`、`release`、`pour` 的分段执行和结果校验 |
-| `atomic_skill/move.py` | 一次运动到目标 |
-| `atomic_skill/pick.py` | 接近、抓取、抬升、离散距离回撤 |
-| `atomic_skill/put.py` | 接近、放置、释放、回撤 |
-| `atomic_action/manipulation/grasp/action.py` | 直接抓取原子动作：开指、闭合与抓取结果 |
-| `atomic_action/manipulation/release/action.py` | 直接释放原子动作：张开夹爪与释放结果 |
-| `atomic_skill/pull.py` | 拉动编排入口 `CommandPullExecutor` |
-| `atomic_skill/push.py` | 推动编排入口 `CommandPushExecutor`，以及既有接触推动流程 |
-| `atomic_skill/pour.py` | 非接触干式倒水编排：虚拟出水口对准、逐步倾斜和回退结果 |
-| `atomic_skill/pull.py`、`atomic_skill/push.py` | 各自负责推拉编排、接近、抓取、执行、反馈与三态结果 |
+| `skills/atomic_skill/runner.py` | `move`、`pick`、`put`、`grasp`、`release`、`pour` 的分段执行和结果校验 |
+| `skills/atomic_skill/move_to.py` | 一次运动到目标 |
+| `skills/atomic_skill/pick.py` | 接近、抓取、抬升、离散距离回撤 |
+| `skills/atomic_skill/put.py` | 接近、放置、释放、回撤 |
+| `skills/atomic_action/manipulation/grasp/action.py` | 直接抓取原子动作：开指、闭合与抓取结果 |
+| `skills/atomic_action/manipulation/release/action.py` | 直接释放原子动作：张开夹爪与释放结果 |
+| `skills/atomic_skill/pull.py` | 拉动编排入口 `CommandPullExecutor` |
+| `skills/atomic_skill/push.py` | 推动编排入口 `CommandPushExecutor`，以及既有接触推动流程 |
+| `skills/atomic_skill/pour.py` | 非接触干式倒水编排：虚拟出水口对准、逐步倾斜和回退结果 |
+| `skills/atomic_skill/pull.py`、`skills/atomic_skill/push.py` | 各自负责推拉编排、接近、抓取、执行、反馈与三态结果 |
 | `interaction/wrist_observation.py` | 腕部相机对准接近位姿的几何计算 |
 | `grasp_collision.py` | 夹爪及携带物碰撞检查、规划缓存 |
 | `closure_validation.py` | 推拉等接触技能复用的闭合验证辅助 |
 | `carrying_safety.py` | 携带安全距离 |
 | `config/scene.001.runtime.json` | 运行组件、资源路径、质量、机器人标定 |
-| `atomic_action.md` | 命令参数及行为说明 |
+| `SKILLS.md` | 命令参数及行为说明 |
 
 ## 命令示例
 
@@ -71,7 +71,7 @@
 - `../requests/commands.002/commands.002.json`：拉开上层抽屉、释放把手后直接抓取并放入苹果、关闭抽屉，最后回 home。
 - `requests/commands.004/commands.004.json`：UR10 使用 `ur10_table_sorting.json` 场景，抓起苹果放入篮子。
 
-pick 先接近、闭合确认，再沿世界 Z 抬升，最后独立按 15、12、10、14、13、11 cm 尝试回撤。详细语义以 [atomic_action.md](atomic_action.md) 为准。
+pick 先接近、闭合确认，再沿世界 Z 抬升，最后独立按 15、12、10、14、13、11 cm 尝试回撤。详细语义以 [SKILLS.md](SKILLS.md) 为准。
 
 ## 诊断工具
 
@@ -120,7 +120,7 @@ Piper 场景统一入口命令：
 
 
 
-抓取准备的直线接近不可行时，pick、pull、抓持式 push 可以降级为 atomic_skill/move 的避障位姿移动：保持原抓取目标，取消直线路径要求，达到并验证实测位姿后才闭合。只有规划失败且该次尝试没有实际运动时才重试；执行中的失败不自动切换。失败记录及降级结果都写入报告，详见 atomic_action.md 的“抓取前的避障降级”。
+抓取准备的直线接近不可行时，pick、pull、抓持式 push 可以降级为 skills/atomic_skill/move_to.py 的避障位姿移动：保持原抓取目标，取消直线路径要求，达到并验证实测位姿后才闭合。只有规划失败且该次尝试没有实际运动时才重试；执行中的失败不自动切换。失败记录及降级结果都写入报告，详见 SKILLS.md 的“抓取前的避障降级”。
 
 
 

@@ -113,7 +113,7 @@ description 是描述文本，当前入口不会根据它自动拆解自然语�
 
 五、按命令解析目标与拆分技能
 ------------------------------------------------------------
-编排：atomic_skill/runner.py，TaskSkillExecutor。
+编排：skills/atomic_skill/runner.py，TaskSkillExecutor。
 命令转换：demo/interaction/command_converter.py。
 交互目标：demo/interaction/object_library.py 及视觉、放置等相关模块。
 
@@ -130,7 +130,7 @@ description 是描述文本，当前入口不会根据它自动拆解自然语�
 
 六、IK 候选与几何路径规划
 ------------------------------------------------------------
-公共运动流程：atomic_action/motion/common/action.py，_MoveExecutor。
+公共运动流程：skills/atomic_action/motion/common/action.py，_MoveExecutor。
 运动类型包括 joint、linear、circular。
 
 位姿目标 -> IK 多解 -> 等价关节构型及限位检查
@@ -265,7 +265,7 @@ output/
 不能只复制场景和任务文件就期待运行，因为机器人 URDF、网格及本地库均为外部依赖。
 
 关键目录：
-demo/、atomic_skill/、atomic_action/、execution/、kinematics/、planning/、collision/、
+demo/、skills/atomic_skill/、skills/atomic_action/、execution/、kinematics/、planning/、collision/、
 sensors/、utils/、services/、libraries/、config/、requests/。
 
 Python 依赖：根 requirements.txt（注释指定 Python 3.10）。
@@ -315,11 +315,11 @@ demo/run_demo.py                           总入口、初始化、命令循环�
 execution/resources/resolver.py            场景解析、配置和资源一致性
 demo/scene/assembler.py                    场景对象与资产装配
 execution/resources/assembly.py            机器人装配
-atomic_skill/runner.py                     技能命令分派及子步骤编排
+skills/atomic_skill/runner.py                     技能命令分派及子步骤编排
 demo/interaction/command_converter.py      结构化命令到运动请求
 demo/interaction/object_library.py         对象库交互目标与候选
 demo/interaction/vlm_grasp.py              视觉交互目标解析
-atomic_action/motion/common/action.py      运动校验、策略、规划和执行流程
+skills/atomic_action/motion/common/action.py      运动校验、策略、规划和执行流程
 planning/planners/                         直接路径、RRT、优化及 cuRobo
 planning/trajectory/time_parameterization.py 连续化、时间参数化和执行前验证
 execution/backends/mujoco/backend.py       MuJoCo 控制与状态采样

@@ -106,6 +106,30 @@ def relative_tool_motion(backend, parameters, operation):
                         'arc_angle':float(np.deg2rad(angle))}
 
 
+def link_arc_parameters(resources, backend, parameters):
+    """Resolve the held link's revolute joint in the current world frame."""
+    if 'arc_center' in parameters or 'arc_axis' in parameters:
+        raise ValueError('For a link-based arc specify link and angle_deg only for the arc geometry')
+    held = backend.gripper_controller.held_name
+    if parameters.get('target') is not None:
+        selected = body_name(resources, parameters)
+    else:
+        selected = held
+        if not selected or selected.rpartition('__')[2] != parameters['link']:
+            raise ValueError('The specified link must match the currently held link')
+    if held != selected or selected not in backend.object_ids:
+        raise ValueError('The specified link must match the currently held link')
+    body = backend.object_ids[selected]
+    model = backend.model
+    if model.body_jntnum[body] != 1:
+        raise ValueError('Circular push/pull requires exactly one hinge on the selected link')
+    joint = int(model.body_jntadr[body])
+    if model.jnt_type[joint] != mujoco.mjtJoint.mjJNT_HINGE:
+        raise ValueError('Circular push/pull requires a hinge joint on the selected link')
+    return dict(parameters, arc_center=backend.data.xanchor[joint].tolist(),
+                arc_axis=backend.data.xaxis[joint].tolist())
+
+
 def _handle_pose(backend, body):
     """Infer a grasp frame from a bar and its rigid support geoms on one link."""
     model = backend.model
@@ -114,18 +138,33 @@ def _handle_pose(backend, body):
             (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g) or '')]
     supports = [g for g in geoms if 'graspable_handle_support_' in
                 (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g) or '')]
-    if len(bars) != 1 or not supports:
-        raise ValueError('Automatic pull needs one handle bar and its supports on the selected link')
+    if len(bars) != 1:
+        raise ValueError('Expected one handle bar on the selected link')
     bar = bars[0]
     center = np.asarray(model.geom_pos[bar], dtype=float)
     rotation = Rotation.from_quat(np.asarray(model.geom_quat[bar])[[1, 2, 3, 0]]).as_matrix()
     long_axis = int(np.argmax(model.geom_size[bar, :3]))
-    offset = rotation.T @ (center - np.mean(model.geom_pos[supports], axis=0))
-    offset[long_axis] = 0.0
-    normal_axis = int(np.argmax(np.abs(offset)))
-    if abs(offset[normal_axis]) < 0.002:
-        raise ValueError('Handle supports do not determine a unique outward normal')
-    normal = rotation[:, normal_axis] * np.sign(offset[normal_axis])
+    if supports:
+        offset = rotation.T @ (center - np.mean(model.geom_pos[supports], axis=0))
+        offset[long_axis] = 0.0
+        normal_axis = int(np.argmax(np.abs(offset)))
+        if abs(offset[normal_axis]) < 0.002:
+            raise ValueError('Handle supports do not determine a unique outward normal')
+        normal = rotation[:, normal_axis] * np.sign(offset[normal_axis])
+    else:
+        # Some door assets mark only the bar. Use the largest flat box on
+        # the same link as the panel and orient its normal toward the bar.
+        panels = [g for g in geoms if g != bar and model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX
+                  and np.sort(model.geom_size[g])[1] > 4 * min(model.geom_size[g])]
+        if not panels:
+            raise ValueError('Handle requires supports or an identifiable door panel')
+        panel = max(panels, key=lambda g: np.prod(np.sort(model.geom_size[g])[1:]))
+        panel_rotation = Rotation.from_quat(model.geom_quat[panel][[1, 2, 3, 0]]).as_matrix()
+        normal = panel_rotation[:, np.argmin(model.geom_size[panel])]
+        separation = (center - model.geom_pos[panel]) @ normal
+        if abs(separation) <= min(model.geom_size[panel]):
+            raise ValueError('Handle does not project beyond the selected panel')
+        normal = normal * np.sign(separation)
     x_axis = rotation[:, long_axis]
     z_axis = -normal
     y_axis = np.cross(z_axis, x_axis)

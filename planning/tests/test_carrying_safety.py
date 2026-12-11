@@ -5,7 +5,7 @@ from unittest.mock import patch
 import mujoco
 import numpy as np
 
-from demo.interaction.carrying_safety import split_carrying_safety, payload_safety_distance
+from demo.interaction.carrying_safety import split_carrying_safety, payload_safety_distance, put_payload_contacts
 from collision.planning_policy import freeze_policy, pair_limit, planning_signature
 from planning.tests.test_curobo_policy import scene
 from libraries.curobo.runtime_policy import export_runtime
@@ -86,7 +86,7 @@ class CarryingSafetyTests(unittest.TestCase):
                 model.geom_size[g('target')] = [.01, .01, .1]
                 checker.carrying_safety_distance = .003
                 # This fixture's gripper is an exact sphere, so no production mesh template is needed.
-                with patch('collision.proxy._gripper_spheres', side_effect=lambda geom, _: [
+                with patch('collision.proxy._gripper_spheres', side_effect=lambda geom, templates, point_cache: [
                         {'center': np.asarray(geom['matrix'])[:3, 3].tolist(), 'radius': geom['size'][0]}]):
                     if simplified:
                         checker.enable_planning_proxy()
@@ -95,6 +95,15 @@ class CarryingSafetyTests(unittest.TestCase):
                         return [c for c in result.contacts if {c['geom1'], c['geom2']} == {'payload', 'target'}]
                     self.assertTrue(payload_contacts(.003))  # Overlap is not allowed by the new default.
                     self.assertTrue(payload_contacts(0.))  # Execution still rejects penetration.
+                    with put_payload_contacts(checker):
+                        self.assertFalse(payload_contacts(.003))
+                        self.assertFalse(payload_contacts(0.))
+                        model.body_pos[target, 2] += .003
+                        checker.scene_revision = getattr(checker, 'scene_revision', 0) + 1
+                        self.assertTrue(payload_contacts(.003))
+                        model.body_pos[target, 2] -= .003
+                        checker.scene_revision += 1
+                    self.assertTrue(payload_contacts(.003))
                     checker.carrying_safety_distance = 0.
                     self.assertTrue(payload_contacts(.003))  # Setting changes invalidate cached results.
                     checker.carrying_safety_distance = .003

@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from atomic_action.motion.common.action import _MoveExecutor
+from skills.atomic_action.motion.common.action import _MoveExecutor
 from planning import CollisionFreePlanner, DirectPlanner
 
 

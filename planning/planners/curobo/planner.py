@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from execution.config import joint_goal_tolerance
 import time
 
 
@@ -57,7 +58,7 @@ class CuroboPlanner:
             return deepcopy(self.scene),self.robot_object_id
         if self.robot_runtime is not None:
             from demo.interaction.command_converter import _deep_merge
-            from atomic_action.motion.common.utils.validation import validate_move_request
+            from skills.atomic_action.motion.common.utils.validation import validate_move_request
             defaults = getattr(getattr(self.robot_runtime, 'resources', None), 'scene', {}).get('move_defaults', {})
             defaults = _deep_merge(defaults, self.config.get('move_defaults', {}))
             current_request = request or {'target': {'type': 'joint',
@@ -83,7 +84,7 @@ class CuroboPlanner:
         source = {'scene':scene} if scene is not None else request
         snapshot,ident=self._snapshot(source)
         from demo.interaction.command_converter import _deep_merge
-        from atomic_action.motion.common.utils.validation import validate_move_request
+        from skills.atomic_action.motion.common.utils.validation import validate_move_request
         defaults=_deep_merge(snapshot.get('move_defaults',{}),self.config.get('move_defaults',{}))
         normalized=validate_move_request(_deep_merge(defaults,request or {
             'target':{'type':'joint','joint_positions':[0.]*6}}))
@@ -124,7 +125,7 @@ class CuroboPlanner:
                    'selection_reason':'Explicit official cuRobo backend selection'}
         try:
             from demo.interaction.command_converter import _deep_merge
-            from atomic_action.motion.common.utils.validation import validate_move_request
+            from skills.atomic_action.motion.common.utils.validation import validate_move_request
             capture_start = time.perf_counter()
             snapshot,ident=self._snapshot(request)
             timing['scene_snapshot'] = time.perf_counter() - capture_start
@@ -228,7 +229,8 @@ class CuroboPlanner:
                 runtime=self.robot_runtime
                 if list(runtime.joint_names)!=trajectory['joint_names']:
                     raise ValueError('cuRobo and execution backend joint names/order differ')
-                if not np.allclose(runtime.get_joint_positions(),trajectory['waypoints'][0],atol=1e-3,rtol=0):
+                start_error = np.max(np.abs(np.asarray(runtime.get_joint_positions()) - trajectory['waypoints'][0]))
+                if not start_error < joint_goal_tolerance():
                     raise ValueError('Runtime moved after the planning snapshot; request a fresh plan')
                 limits=np.asarray(runtime.joint_limits)
                 points=np.asarray(trajectory['waypoints'])
@@ -254,7 +256,7 @@ class CuroboPlanner:
                 execute_started=time.perf_counter()
                 execution=runtime.execute_trajectory(execution_input,timeout=normalized['constraints']['timeout'])
                 timing['execution']=time.perf_counter()-execute_started
-                if execution.get('grasp_error') or execution.get('joint_error',0.)>.02:
+                if execution.get('grasp_error') or execution.get('joint_error',0.) >= joint_goal_tolerance():
                     raise RuntimeError('Execution backend reported tracking/grasp failure')
                 execution['planning_time']=trajectory['planning_time']
                 execution['planned_duration']=trajectory['duration']
@@ -270,7 +272,8 @@ class CuroboPlanner:
                     'execution_result':execution,'planned_only':not execute,'timing':timing,
                     'motion_time':execution.get('execution_time',0.) if execution else 0.,'error':None}
         except Exception as exc:
-            from atomic_action.motion.common.utils.error_codes import failure_result
+            from skills.atomic_action.motion.common.utils.error_codes import failure_result
+            from planning.common.errors import PlanningError
             code='INVALID_REQUEST' if stage=='validation' else 'CUROBO_FAILED' if stage=='planning' else 'EXECUTION_FAILED'
             runtime_error = getattr(exc, 'curobo_error', None)
             stopped = isinstance(runtime_error, dict) and runtime_error.get('worker_restart_required')
@@ -278,6 +281,9 @@ class CuroboPlanner:
                 code = runtime_error.get('error_code', code)
             result=failure_result(code,str(exc),failed_stage=stage,recoverable=not stopped,
                                   details=runtime_error)
+            if isinstance(exc, PlanningError):
+                result=failure_result(exc.code, str(exc), failed_stage='planning',
+                                      recoverable=exc.recoverable, details=exc.details)
             if isinstance(exc,TimeoutError):
                 result['status']='timeout'
             result.update(selection=selection,timing={**timing,'total':time.perf_counter()-started})

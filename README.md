@@ -44,7 +44,9 @@ CUDA 版本按显卡和驱动二选一，两个入口都会自动加载共享依
 | `planning/` | 运动规划模块，负责 Direct、RRT-Connect 避障、交互接近/撤退候选、接触路径检查和时间参数化；cuRobo 可显式选择。 |
 | `sensors/` | 与具体后端无关的传感器接口和数据结构，例如统一的 RGB-D 相机帧。 |
 | `services/` | 独立服务模块，目前主要包含对象库服务、场景索引和服务启动入口。 |
-| `atomic_action/` | 原子技能实现，包括运动、抓取、释放、推拉、按压、定位和搜索等技能的接口、配置、校验和策略。 |
+| `skills/atomic_action/` | 底层动作，包括运动、抓取、释放和感知。 |
+| `skills/atomic_skill/` | 子任务技能，包括 approach、pick、put 等命令及其执行器。 |
+| `skills/task_skill/` | 组合任务技能，包括 PickUp、PlaceOn、PickAndPlace、Open 和 Close。 |
 | `tools/` | 独立验证、诊断、基准和 CuRobo 测试工具。 |
 | `utils/` | 跨模块复用的通用工具，目前主要提供仿真运行时辅助功能。 |
 | `libraries/simplatform/` | SimPlatform 统一组件目录，包含源码、Python SDK、原生 DLL 和运行时依赖。 |
@@ -98,7 +100,7 @@ CUDA 版本按显卡和驱动二选一，两个入口都会自动加载共享依
 
 ### 4. 解析任务并组织阶段
 
-`requests/` 中的命令由 `demo/` 解析，`atomic_skill/runner.py` 按任务类型组织执行阶段。
+`requests/` 中的命令由 `demo/` 解析，`skills/atomic_skill/runner.py` 按任务类型组织执行阶段。
 
 典型阶段包括：
 
@@ -109,13 +111,13 @@ CUDA 版本按显卡和驱动二选一，两个入口都会自动加载共享依
 - 抬升、撤退和释放
 - 结果验证与报告记录
 
-`atomic_skill/` 负责任务语义和阶段编排，生成标准化的技能请求，不直接承担通用规划器的执行职责。
+`skills/atomic_skill/` 负责任务语义和阶段编排，生成标准化的技能请求，不直接承担通用规划器的执行职责。
 
 ### 5. 运动学求解和路径规划
 
 任务请求进入技能和规划链路后，通常经过以下模块：
 
-1. `atomic_action/` 校验请求、选择技能策略并生成执行所需的标准请求。
+1. `skills/atomic_action/` 校验请求、选择技能策略并生成执行所需的标准请求。
 2. `kinematics/` 根据目标位姿或关节目标求解 IK，并验证解的连续性、关节限制和目标可达性。
 3. `planning/` 生成直接路径或避碰路径，执行接近、接触、撤退等候选路径检查，并进行轨迹平滑和时间参数化。
 4. `collision/` 检查目标状态、路径采样点和轨迹段是否碰撞。

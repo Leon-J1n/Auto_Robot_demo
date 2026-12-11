@@ -6,7 +6,7 @@
 
 边界规则：
 
-1. 任务命令由 `atomic_skill` 和 `atomic_action` 解析为规范化 Move 请求。
+1. 任务命令由 `skills/atomic_skill/` 和 `skills/atomic_action/` 解析为规范化 Move 请求。
 2. 直接路径、RRT 扩展和最终复核通过注入的碰撞检查器执行。
 3. cuRobo 作为显式规划后端保留；其适配器位于 `planning/planners/curobo/`，官方运行时和 GPU worker 位于 `libraries/curobo/`。
 4. 规划输出交给 `execution` 执行；执行阶段不重新规划，也不由本模块推进物理仿真。
@@ -43,7 +43,7 @@ planning/
 ```text
 Task command / skill request
         ↓
-atomic_action.motion.common 规范化请求、IK 候选和 path_request
+skills.atomic_action.motion.common 规范化请求、IK 候选和 path_request
         └─ joint/linear/circular → DirectPlanner / interaction planner
                                  ├─ 直接路径可行 → 直接轨迹
                                  └─ 碰撞且允许改道 → CollisionFreePlanner → RRT-Connect

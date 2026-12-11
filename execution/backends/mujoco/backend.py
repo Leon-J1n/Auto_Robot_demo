@@ -9,6 +9,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from ...resources import component
+from ...config import joint_goal_tolerance
 
 
 from .scene_compiler import compile_scene
@@ -244,7 +245,9 @@ class MuJoCoExecutionBackend:
 
     def advance_gripper(self, duration):
         """Hold the arm using its actuators while the gripper and objects evolve."""
-        goal = self.get_joint_positions()
+        goal = getattr(self, 'gripper_arm_hold_target', None)
+        if goal is None:
+            goal = self.get_joint_positions()
         started = time.perf_counter()
         sim_start = float(self.data.time)
         next_frame = sim_start
@@ -289,6 +292,7 @@ class MuJoCoExecutionBackend:
         self.viewer_sync_count += 1
 
     def get_state(self):
+        from collision.support_motion import observe_sliding_supports
         base = np.eye(4)
         base[:3, :3] = self.data.xmat[self.base_id].reshape(3, 3)
         base[:3, 3] = self.data.xpos[self.base_id]
@@ -311,6 +315,8 @@ class MuJoCoExecutionBackend:
                     for name, address in joints.items()} for identifier, joints in self.scene_driver_joints.items()},
                 'joint_names': list(self.joint_names), 'joints': self.get_joint_positions().tolist(),
                 'gripper': payload,
+                'support_relations': observe_sliding_supports(
+                    self.model, self.data, c.held_name if payload and payload.get('holding') else None),
                 'mechanisms': mechanisms,
                 'arm_control': {
                     'joint_error_rad': (self.data.ctrl[self.actuator_ids] - self.get_joint_positions()).tolist(),
@@ -351,7 +357,7 @@ class MuJoCoExecutionBackend:
             raise ValueError('Execution timeout must be finite and positive')
         if np.any(q < self.joint_limits[:, 0] - 1e-8) or np.any(q > self.joint_limits[:, 1] + 1e-8):
             raise ValueError('Trajectory exceeds joint limits')
-        if not np.allclose(q[0], self.get_joint_positions(), atol=0.002):
+        if not np.max(np.abs(q[0] - self.get_joint_positions())) < joint_goal_tolerance():
             raise ValueError('Trajectory start differs from execution state')
         start = time.perf_counter(); sim_start = self.data.time
         frames, next_frame = [], self.data.time
@@ -372,6 +378,16 @@ class MuJoCoExecutionBackend:
             (getattr(self.gripper_controller, 'held_name', None)
              and getattr(self.gripper_controller, '_holding', False)))
         completion = None
+        stroke = trajectory.get('stroke')
+        if stroke:
+            stroke_start = self.data.site_xpos[self.tip_id].copy()
+            stroke_angle = 0.
+            previous_rotation = self.data.site_xmat[self.tip_id].reshape(3, 3).copy()
+            if 'arc_angle' in stroke:
+                axis = np.asarray(stroke['arc_axis'])
+                previous_radius = np.cross(axis, stroke_start - stroke['arc_center'])
+                track_orbit = np.linalg.norm(previous_radius) > 1e-6
+        contact_lost_since = None
         velocity_feedforward = (trajectory.get('diagnostics', {}).get('time_parameterization', {})
                                 .get('time_law') == 'local_acceleration_bounds')
         reference_velocities = np.gradient(q, stamps, axis=0)
@@ -403,6 +419,16 @@ class MuJoCoExecutionBackend:
                 mujoco.mj_step(self.model, self.data)
                 mujoco.mj_forward(self.model, self.data)
             self.physics_steps += 1
+            if stroke and 'arc_angle' in stroke:
+                if track_orbit:
+                    radius = np.cross(axis, self.data.site_xpos[self.tip_id] - stroke['arc_center'])
+                    stroke_angle += np.arctan2(axis @ np.cross(previous_radius, radius), previous_radius @ radius)
+                    previous_radius = radius
+                else:
+                    rotation = self.data.site_xmat[self.tip_id].reshape(3, 3)
+                    increment = Rotation.from_matrix(rotation @ previous_rotation.T).as_rotvec()
+                    stroke_angle += float(increment @ axis)
+                    previous_rotation = rotation.copy()
             max_tracking = max(max_tracking, float(np.max(np.abs(self.get_joint_positions() - ref))))
             if self.data.time + 1e-10 >= next_frame:
                 state = self.get_state()
@@ -410,6 +436,19 @@ class MuJoCoExecutionBackend:
                 frames.append(state)
                 if self.frame_callback:
                     self.frame_callback(state)
+                if trajectory.get('monitor_carry_contact') and holding_required:
+                    if payload and payload.get('contact_lost'):
+                        if contact_lost_since is None:
+                            contact_lost_since = self.data.time
+                        if self.data.time - contact_lost_since >= .15:
+                            actual = self.get_joint_positions()
+                            self.data.ctrl[self.actuator_ids] = actual
+                            return dict(final_joint_state=actual.tolist(), frames=frames,
+                                motion_completed=False, execution_time=time.perf_counter() - start,
+                                grasp_error=dict(error_message='持物接近时持续失去双侧指垫接触',
+                                    evidence=dict(payload, object_id=self.gripper_controller.held_name)))
+                    else:
+                        contact_lost_since = None
                 if self.viewer is not None:
                     self._sync_viewer()
                     # Pace against elapsed wall time rather than adding a fixed
@@ -432,6 +471,18 @@ class MuJoCoExecutionBackend:
                     break
                 if elapsed > stamps[-1] + 5 or wall_elapsed > timeout:
                     reason = 'wall_time_limit' if wall_elapsed > timeout else 'goal_not_converged'
+                    if stroke:
+                        if 'distance' in stroke:
+                            displacement = self.data.site_xpos[self.tip_id] - stroke_start
+                            progress = float(displacement @ stroke['direction']) / stroke['distance']
+                        else:
+                            progress = stroke_angle / stroke['arc_angle']
+                        completion.update(stroke_progress=progress, timeout_reason=reason)
+                        grip = self.gripper_controller.get_state() if self.gripper_controller else {}
+                        if progress > .90 and grip.get('holding') and not grip.get('contact_lost'):
+                            completion['reason'] = 'stroke_timeout_completed'
+                            self.data.ctrl[self.actuator_ids] = self.get_joint_positions()
+                            break
                     raise TrajectoryTimeout(reason, {**completion, 'planned_duration_s': float(stamps[-1]),
                         'simulation_elapsed_s': float(self.data.time - sim_start),
                         'wall_elapsed_s': wall_elapsed, 'wall_timeout_s': timeout,
@@ -442,7 +493,8 @@ class MuJoCoExecutionBackend:
                 'execution_time': time.perf_counter() - start, 'simulation_duration': float(self.data.time - sim_start),
                 'physics_steps': int(round((self.data.time - sim_start) / dt)),
                 'max_tracking_error_rad': max_tracking, 'frames': frames,
-                'motion_completed': bool(completion and completion['converged']), 'grasp_error': None,
+                'motion_completed': completion['converged'] or completion.get('reason') == 'stroke_timeout_completed',
+                'grasp_error': None,
                 'contact_diagnostics': {'mode': 'command_end', 'samples': 0},
                 'completion': completion,
                 'velocity_feedforward': velocity_feedforward,

@@ -9,12 +9,38 @@ import pickle
 from time import perf_counter
 
 from collision.backends.simplatform_fcl import SimPlatformFCLCollisionChecker, CollisionResult
-from collision.planning_policy import contact_bodies, grasp_contact_geometry
+from collision.planning_policy import FINGER_PAD_BODIES, contact_bodies, grasp_contact_geometry
 from execution.resources import component
-from demo.interaction.carrying_safety import payload_pair_limit
+from demo.interaction.carrying_safety import PUT_PAYLOAD_LIMIT_M, payload_pair_limit
 
 
 class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
+    @contextmanager
+    def sliding_support_scope(self):
+        from collision.support_motion import SlidingSupport
+        prediction = SlidingSupport.from_contacts(self.backend)
+        if prediction is None:
+            yield None
+            return
+        # Static world boxes in the planning proxy cannot represent an
+        # obstacle whose position depends on each sampled arm configuration.
+        proxy = getattr(self, 'planning_proxy', None)
+        self.planning_proxy = None
+        self.sliding_support = prediction
+        self._support_distances = {}
+        self.support_profile = dict(prediction_s=0., fcl_s=0., pair_filter_s=0., exact_checks_s=0.,
+                                    baseline_hits=0, baseline_misses=0, aabb_rejections=0)
+        self._query_cache.clear()
+        self._pair_key = None
+        try:
+            yield prediction
+        finally:
+            self._support_distances.clear()
+            self.sliding_support = None
+            self.planning_proxy = proxy
+            self._query_cache.clear()
+            self._pair_key = None
+
     def enable_planning_proxy(self, options=None):
         """Use one simplified model for direct checks and cuRobo export."""
         from collision.proxy import PlanningProxy
@@ -50,10 +76,11 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
             np.asarray(b.qpos_indices).tobytes(),
             tuple(sorted(getattr(b, 'object_ids', {}).items())),
             self.allow_gripper_environment_contact, frozenset(self.support_geoms),
-            getattr(self, 'carrying_safety_distance', 0.),
+            getattr(self, 'carrying_safety_distance', 0.), getattr(self, 'put_payload_contacts', False),
             frozenset(getattr(self, '_lift_clearance_pairs', {}).items()),
             getattr(self, '_lift_ignored_payload_geoms', frozenset()),
             getattr(self, '_lift_ignored_payload_names', frozenset()),
+            getattr(self, 'sliding_support', None),
         )
         return planning_state_signature(b, self), policy
 
@@ -211,7 +238,8 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
         self.support_geoms = set()
         self._tool_environment_pairs = np.asarray([
             (tool, other) for tool in self.tool_geoms for other in self.geoms
-            if other not in self.tool_geoms
+            if self.body_names[model.geom_bodyid[tool]] not in FINGER_PAD_BODIES
+            and other not in self.tool_geoms
             and int(model.geom_bodyid[other]) not in self.robot_bodies], dtype=int).reshape(-1, 2)
 
     def _bind_arm_environment_policy(self):
@@ -335,7 +363,8 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
         pairs = getattr(self, '_tool_environment_pairs', None)
         if pairs is None:
             pairs = np.asarray([(tool, other) for tool in self.tool_geoms for other in self.geoms
-                                if other not in self.tool_geoms
+                                if self.body_names[model.geom_bodyid[tool]] not in FINGER_PAD_BODIES
+                                and other not in self.tool_geoms
                                 and int(model.geom_bodyid[other]) not in self.robot_bodies], dtype=int).reshape(-1, 2)
         if not len(pairs):
             return CollisionResult(False, float('inf'), ())
@@ -409,6 +438,7 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
                     ancestor = int(m.body_parentid[ancestor])
         moving = self.tool_geoms | {g for g in self.geoms
                                     if int(m.geom_bodyid[g]) in payload_bodies}
+        moving = {geom for geom in moving if self.body_names[int(m.geom_bodyid[geom])] not in FINGER_PAD_BODIES}
         for tool in moving:
             for other in self.geoms:
                 body = int(m.geom_bodyid[other])
@@ -417,7 +447,7 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
                 support = int(m.geom_bodyid[tool]) in payload_bodies and other in self.support_geoms
                 limit = payload_pair_limit(safety_distance, getattr(self, 'carrying_safety_distance', 0.),
                                            int(m.geom_bodyid[tool]), body, payload_bodies,
-                                           self.robot_bodies, support=support)
+                                           self.robot_bodies, support=support, put=getattr(self, 'put_payload_contacts', False))
                 distance = float(mujoco.mj_geomDistance(
                     m, d, tool, other, max(.005, float(limit) + .001), None))
                 if distance <= max(0., limit):
@@ -444,6 +474,11 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
         # Geometry queries need transforms only. Full forward dynamics builds
         # contact constraints for even deliberately infeasible candidate poses.
         mujoco.mj_kinematics(m, d)
+        prediction = getattr(self, 'sliding_support', None)
+        if prediction is not None:
+            started = perf_counter()
+            prediction.position_probe(b, d)
+            self.support_profile['prediction_s'] += perf_counter() - started
         controller = b.gripper_controller
         held = getattr(controller, 'held_name', None)
         payload_body = b.object_ids[held] if held else None
@@ -501,6 +536,7 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
                getattr(self, '_physical_closure_target', None),
                self.allow_gripper_environment_contact,
                getattr(self, 'carrying_safety_distance', 0.),
+               getattr(self, 'put_payload_contacts', False),
                getattr(self, '_arm_environment_geom_pairs', frozenset()),
                frozenset(getattr(self, '_lift_clearance_pairs', {}).items()),
                getattr(self, '_lift_ignored_payload_geoms', frozenset()),
@@ -509,8 +545,12 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
         if cached is not None:
             self._query_cache.move_to_end(query_key)
             return deepcopy(cached)
+        profile = self.support_profile if getattr(self, 'sliding_support', None) is not None else None
+        started = perf_counter() if profile is not None else 0.
         base = (CollisionResult(False, float('inf'), ()) if getattr(self, '_policy_only', False) else
                 super().check(joints, safety_distance=safety_distance, allowed_geom_ids=allowed_geom_ids))
+        if profile is not None:
+            profile['fcl_s'] += perf_counter() - started
         if not hasattr(self, 'backend'):
             return base
         b, d, m = self.backend, self.probe, self.backend.model
@@ -590,8 +630,14 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
                                             and any(str(name).startswith('robotiq_2f85')
                                                     for name in (c.get('geom1', ''), c.get('geom2', '')))))
         target_geoms, arm_pairs = grasp_contact_geometry(self)
+        prediction = getattr(self, 'sliding_support', None)
+        followers = prediction.bodies if prediction else frozenset()
+        if followers:
+            moving.update(g for g in self.geoms if m.geom_bodyid[g] in followers)
         target_bodies = {int(m.geom_bodyid[g]) for g in target_geoms}
         moving |= target_geoms
+        if profile is not None:
+            started = perf_counter()
         pair_key = (held, target, target_object_id, frozenset(target_bodies),
                     frozenset(self.support_geoms), self.allow_gripper_environment_contact,
                     allow_target_contact, gripper_width is not None,
@@ -605,6 +651,9 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
             payload_a = np.isin(ba, list(payload_bodies))
             payload_z = np.isin(bz, list(payload_bodies))
             mask &= robot_a | robot_z | payload_a | payload_z
+            if followers:
+                mask |= (~rigid & ~internal &
+                         (np.isin(ba, list(followers)) ^ np.isin(bz, list(followers))))
             ignored = getattr(self, '_lift_ignored_payload_geoms', ())
             mask &= ~np.isin(aa, list(ignored)) & ~np.isin(zz, list(ignored))
             if gripper_width is not None:
@@ -654,19 +703,62 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
             gap = np.linalg.norm(d.geom_xpos[aa] - d.geom_xpos[zz], axis=1) - m.geom_rbound[aa] - m.geom_rbound[zz]
             broad_margin = max(float(safety_distance), .005,
                                getattr(self, 'carrying_safety_distance', 0.) if safety_distance > 0 and held else 0.)
-            for a, z, support in self._pairs[gap <= broad_margin]:
+            candidates = self._pairs[gap <= broad_margin]
+            if profile is not None and len(candidates):
+                # Reuse model-local boxes; only transform them at the sampled drawer state.
+                # For separated boxes mj_geomDistance would return its query cutoff.
+                first, second = candidates[:, 0], candidates[:, 1]
+                boxes = m.geom_aabb.reshape(-1, 2, 3)
+                rotations = d.geom_xmat.reshape(-1, 3, 3)
+                centers = d.geom_xpos + np.einsum('gij,gj->gi', rotations, boxes[:, 0])
+                half = np.einsum('gij,gj->gi', np.abs(rotations), boxes[:, 1])
+                separation = np.max(np.abs(centers[first] - centers[second]) - half[first] - half[second], axis=1)
+                exempt = ((m.geom_type[first] == mujoco.mjtGeom.mjGEOM_PLANE)
+                          | (m.geom_type[second] == mujoco.mjtGeom.mjGEOM_PLANE))
+                distant = ~exempt & (separation > broad_margin + .001 + 1e-8)
+                # At small margins all rejected pairs have exactly the same .005 cutoff.
+                # For larger signed/pair-specific limits retain the exact distance queries.
+                if max(safety_distance, getattr(self, 'carrying_safety_distance', 0.)) <= .004 and np.any(distant):
+                    minimum = min(minimum, .005)
+                    profile['aabb_rejections'] += int(np.count_nonzero(distant))
+                    candidates = candidates[~distant]
+            if profile is not None:
+                profile['pair_filter_s'] += perf_counter() - started
+                started = perf_counter()
+            for a, z, support in candidates:
                 ba, bz = int(m.geom_bodyid[a]), int(m.geom_bodyid[z])
                 limit = payload_pair_limit(safety_distance, getattr(self, 'carrying_safety_distance', 0.),
-                                           ba, bz, payload_bodies, self.robot_bodies, support=support)
+                                           ba, bz, payload_bodies, self.robot_bodies, support=support, put=getattr(self, 'put_payload_contacts', False))
                 distance = float(mujoco.mj_geomDistance(m, d, int(a), int(z), max(.005, limit + .001), None))
                 minimum = min(minimum, distance)
-                if distance <= limit + 1e-9:
+                if (distance < limit - 1e-9 if getattr(self, 'put_payload_contacts', False) and limit == PUT_PAYLOAD_LIMIT_M
+                        else distance <= limit + 1e-9):
+                    if prediction and ((ba in followers and bz in prediction.support_bodies)
+                                       or (bz in followers and ba in prediction.support_bodies)):
+                        # The resting object's other convex pieces may already
+                        # be inside the margin. Permit only existing clearance.
+                        # Cache only the live baseline, keyed by both measured poses.
+                        # The predicted distance above is recomputed at every sample.
+                        cutoff = max(.005, limit + .001)
+                        key = (a, z, cutoff, b.data.geom_xpos[a].tobytes(), b.data.geom_xmat[a].tobytes(),
+                               b.data.geom_xpos[z].tobytes(), b.data.geom_xmat[z].tobytes())
+                        initial = self._support_distances.get(key)
+                        if initial is None:
+                            initial = mujoco.mj_geomDistance(m, b.data, int(a), int(z), cutoff, None)
+                            self._support_distances[key] = initial
+                            profile['baseline_misses'] += 1
+                        else:
+                            profile['baseline_hits'] += 1
+                        if distance >= initial - 1e-6:
+                            continue
                     # Lift may retain an existing tool/payload penetration up
                     # to its captured depth. New pairs and deeper overlap fail.
                     if self._leaves_lift_clearance(a, z, distance):
                         continue
                     contacts.append({'geom1': self.body_names[ba], 'geom2': self.body_names[bz], 'distance': distance,
                                      'self_collision': ba in self.robot_bodies and bz in self.robot_bodies})
+            if profile is not None:
+                profile['exact_checks_s'] += perf_counter() - started
         result = CollisionResult(bool(contacts), minimum, tuple(contacts))
         self._query_cache[query_key] = result
         self._query_cache.move_to_end(query_key)

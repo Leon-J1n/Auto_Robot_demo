@@ -2,8 +2,8 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 import numpy as np
-from atomic_action.motion.common.strategies import LinearMove
-from atomic_action.motion.common.utils.validation import validate_move_request
+from skills.atomic_action.motion.common.strategies import LinearMove
+from skills.atomic_action.motion.common.utils.validation import validate_move_request
 from kinematics.core.contracts import IKResult
 from execution.config import linear_sampling_settings, load_global_config
 from execution.resources.resolver import apply_default_scene_settings

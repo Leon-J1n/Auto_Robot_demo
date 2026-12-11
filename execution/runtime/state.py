@@ -16,6 +16,7 @@ class TargetBlackboard:
     def __init__(self):
         self.objects = {}
         self.mechanisms = {}
+        self.support_relations = {}
         self.gripper = {}
         self.simulation_time = None
         self.revision = 0
@@ -95,6 +96,13 @@ class TargetBlackboard:
                 target['pose'] = deepcopy(self.objects[name])
         self.revision += 1
         held = self.gripper.get('object_id')
+        if 'support_relations' in state:
+            self.support_relations = {
+                name: {**deepcopy(relation), 'observed_revision': self.revision,
+                       'simulation_time': timestamp}
+                for name, relation in state['support_relations'].items()}
+        if self.gripper.get('holding'):
+            self.support_relations.pop(held, None)
         if self.gripper.get('holding') and held in self.objects:
             for name, selected in self._pending.items():
                 if held != name and not held.startswith(name + '__'):
@@ -191,6 +199,7 @@ class TargetBlackboard:
             'task_targets': self._task_targets,
             'operation_candidates': self.operation_candidates,
             'mechanisms': self.mechanisms, 'gripper': self.gripper,
+            'support_relations': self.support_relations,
             'model_cache': {'entries': len(self._models), 'hits': self.model_hits, 'misses': self.model_misses},
             'interaction_anchors': [dict(target=name, grasp_index=index, **anchor)
                                     for (name, index), anchor in self._anchors.items()],

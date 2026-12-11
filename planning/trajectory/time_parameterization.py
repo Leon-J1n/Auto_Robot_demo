@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from typing import Any, Mapping
 import numpy as np
+from scipy.spatial.transform import Rotation
 from ..common.errors import PlanningError
 from execution.config import cartesian_tolerances, motion_settings
 from ..constraints.collision_sampling import collision_sampling_settings, rrt_resolution, spline_collision_samples
@@ -40,7 +41,110 @@ def continuous_motion_limits(defaults, dof):
     return tuple(limits)
 
 
-def prepare_continuous_trajectory(trajectory, move_request, *, collision_checker=None, timestep=0.002, kinematics=None):
+def cartesian_linear_geometry(points, move_request, kinematics):
+    """Solve the continuous joint branch along the requested Cartesian line."""
+    from skills.atomic_action.motion.common.strategies.linear_move.linear_move import (
+        _orientation_to_wxyz,
+    )
+
+    start = kinematics.forward(points[0])
+    end = kinematics.forward(points[-1])
+    origin = np.asarray(start['position'], dtype=float)
+    destination = np.asarray(end['position'], dtype=float)
+    distance = float(np.linalg.norm(destination - origin))
+    target_orientation = move_request.get('target', {}).get('orientation')
+    start_rotation = Rotation.from_matrix(np.asarray(start['rotation_matrix'], dtype=float))
+    if target_orientation is None:
+        goal_rotation = start_rotation
+    else:
+        goal_rotation = Rotation.from_quat(_orientation_to_wxyz(target_orientation)[[1, 2, 3, 0]])
+    rotation_delta = (goal_rotation * start_rotation.inv()).as_rotvec()
+
+    # Five millimetre Cartesian samples keep the joint references close enough
+    # that the executor's interpolation also stays within the line tolerance.
+    sample_count = max(2, int(np.ceil(distance / 0.005)) + 1)
+    progress = np.linspace(0.0, 1.0, sample_count)
+    references = [np.asarray(points[0], dtype=float)]
+    seed = references[0]
+    method = move_request.get('strategy_params', {}).get('ik_method', 'auto')
+    max_step = min(float(move_request.get('strategy_params', {}).get('max_joint_step', 0.35)), 0.35)
+    timeout = min(float(move_request.get('planning', {}).get('planning_time', 1.0)), 1.0)
+    for alpha in progress[1:-1]:
+        rotation = Rotation.from_rotvec(rotation_delta * alpha) * start_rotation
+        target_pose = {
+            'position': origin + alpha * (destination - origin),
+            'rotation_matrix': rotation.as_matrix(),
+        }
+        solution = kinematics.solve_one(target_pose, seed=seed, backend=method,
+                                        policy='continuous', timeout=timeout,
+                                        max_joint_step=max_step)
+        seed = np.asarray(solution.solution, dtype=float)
+        references.append(seed)
+    endpoint = np.asarray(points[-1], dtype=float)
+    if np.max(np.abs(endpoint - seed)) > max_step:
+        # The coarse planner and the 5 mm IK pass can reach the same TCP
+        # pose on different branches. Finish the dense branch continuously.
+        solution = kinematics.solve_one(
+            {'position': destination, 'rotation_matrix': goal_rotation.as_matrix()},
+            seed=seed, backend=method, policy='continuous', timeout=timeout,
+            max_joint_step=max_step)
+        endpoint = np.asarray(solution.solution, dtype=float)
+        if np.max(np.abs(endpoint - seed)) > max_step:
+            raise PlanningError('Linear endpoint exceeds joint continuity limit',
+                                code='TRAJECTORY_INVALID', recoverable=True)
+    references.append(endpoint)
+    return np.asarray(references)
+
+
+def _prepare_cartesian_linear_references(points, move_request, kinematics, duration,
+                                        velocity, acceleration, timestep, *, geometry=None):
+    references = (cartesian_linear_geometry(points, move_request, kinematics)
+                  if geometry is None else geometry)
+    sample_count = len(references)
+    progress = np.linspace(0., 1., sample_count)
+
+    # The quintic progress law changes timing only. Its geometric samples stay
+    # on the Cartesian line, and IK maps each sample back to joint space.
+    lookup_u = np.linspace(0.0, 1.0, 10001)
+    lookup_s = lookup_u**3 * (10.0 + lookup_u * (-15.0 + 6.0 * lookup_u))
+    unit_times = np.interp(progress, lookup_s, lookup_u)
+    stamps = unit_times * max(float(duration), timestep)
+    stamps[0], stamps[-1] = 0.0, max(float(duration), timestep)
+
+    # Slower timing is safe for the path geometry. Scale the whole time law
+    # until the sampled joint references respect velocity and acceleration.
+    for _ in range(8):
+        velocities = np.gradient(references, stamps, axis=0)
+        velocities[[0, -1]] = 0.0
+        accelerations = np.gradient(velocities, stamps, axis=0)
+        peak_velocity = np.max(np.abs(velocities), axis=0)
+        peak_acceleration = np.max(np.abs(accelerations), axis=0)
+        velocity_ratio = float(np.max(peak_velocity / velocity))
+        acceleration_ratio = float(np.max(peak_acceleration / acceleration))
+        scale = max(1.0, velocity_ratio * 1.02, np.sqrt(acceleration_ratio) * 1.02)
+        if scale <= 1.000001:
+            break
+        duration = max(float(duration), timestep) * scale
+        stamps = unit_times * duration
+        stamps[0], stamps[-1] = 0.0, duration
+    else:
+        raise PlanningError('Cartesian linear timing exceeds joint limits', code='TRAJECTORY_INVALID',
+                            recoverable=True, details={'stage': 'execution_preparation'})
+
+    # Check the executor's joint interpolation between IK samples as well.
+    fractions = np.linspace(0.0, 1.0, 5, endpoint=False)
+    validation_points = np.asarray([
+        references[index] + fraction * (references[index + 1] - references[index])
+        for index in range(len(references) - 1) for fraction in fractions
+    ] + [references[-1]])
+    return references, stamps, float(stamps[-1]), validation_points, {
+        'sampled_peak_velocity_rad_s': peak_velocity.tolist(),
+        'sampled_peak_acceleration_rad_s2': peak_acceleration.tolist(),
+        'cartesian_sample_count': int(sample_count),
+    }
+
+
+def prepare_continuous_trajectory(trajectory, move_request, *, collision_checker=None, timestep=0.002, kinematics=None, linear_geometry=None):
     from .path import ContinuousJointPath
     result = dict(trajectory)
     circular = move_request.get('motion', {}).get('path_type') == 'circular'
@@ -81,23 +185,34 @@ def prepare_continuous_trajectory(trajectory, move_request, *, collision_checker
     position_tolerance, orientation_tolerance = cartesian_tolerances(
         constraints.get('position_tolerance'), np.deg2rad(angle) if angle is not None else None)
     linear_validation_s = 0.0
-    if kinematics is not None and move_request.get('motion', {}).get('path_type') == 'linear':
+    cartesian_linear_timing = (kinematics is not None and
+                               move_request.get('motion', {}).get('path_type') == 'linear')
+    linear_timing_diagnostics = {}
+    if cartesian_linear_timing:
+        references, stamps, duration, validation_points, linear_timing_diagnostics = (
+            _prepare_cartesian_linear_references(
+                points, move_request, kinematics, duration, velocity, acceleration, timestep, geometry=linear_geometry))
         linear_validation_started = time.perf_counter()
         start_pose, end_pose = kinematics.forward(points[0]), kinematics.forward(points[-1])
         origin = np.asarray(start_pose['position'])
         direction = np.asarray(end_pose['position']) - origin
         length_squared = float(direction @ direction)
-        # Keep Cartesian straightness validation at its previous density;
-        # only collision sampling is relaxed by collision_validation settings.
-        geometry_points = (profile.spline(np.linspace(0, 1,
-            max(len(points)*4, int(np.ceil(profile.max_slope/.01))+1)))
-            if profile is not None else validation_points)
-        for q in geometry_points:
+        max_position_error = 0.0
+        for q in validation_points:
             actual = np.asarray(kinematics.forward(q)['position'])
             fraction = np.clip(float((actual-origin) @ direction)/length_squared, 0, 1) if length_squared > 1e-16 else 0
-            if np.linalg.norm(actual-origin-fraction*direction) > position_tolerance:
-                raise PlanningError('Smoothed trajectory exceeds linear path tolerance', code='TRAJECTORY_INVALID',
-                                    recoverable=True, details={'stage':'execution_preparation'})
+            error = float(np.linalg.norm(actual-origin-fraction*direction))
+            max_position_error = max(max_position_error, error)
+            if error > position_tolerance:
+                raise PlanningError('Time-parameterized linear references exceed path tolerance',
+                                    code='TRAJECTORY_INVALID',
+                                    recoverable=True, details={'stage':'execution_preparation',
+                                                              'position_error_m': error,
+                                                              'position_tolerance_m': position_tolerance})
+        result.setdefault('diagnostics', {})['linear_path_validation'] = {
+            'max_position_error_m': max_position_error,
+            'position_tolerance_m': position_tolerance,
+        }
         linear_validation_s = time.perf_counter() - linear_validation_started
     collision_fallback = None
     collision_validation_s = 0.0
@@ -112,7 +227,7 @@ def prepare_continuous_trajectory(trajectory, move_request, *, collision_checker
             # outside a tightly constrained free-space corridor.  Retry the
             # same validated waypoints with monotone PCHIP before rejecting a
             # feasible RRT path; both candidates are checked by FCL.
-            if len(points) > 1 and profile.interpolator == 'cubic_c2':
+            if len(points) > 1 and profile.interpolator == 'cubic_c2' and not cartesian_linear_timing:
                 fallback = ContinuousJointPath(points, fractions, interpolator='pchip')
                 fallback_refs, fallback_duration = sample(fallback)
                 fallback_validation = spline_collision_samples(
@@ -162,7 +277,8 @@ def prepare_continuous_trajectory(trajectory, move_request, *, collision_checker
     result.pop('accelerations', None)
     result['diagnostics'] = dict(result.get('diagnostics', {}))
     result['diagnostics']['time_parameterization'] = {
-        'backend': 'continuous_precomputed', 'path_interpolator': profile.interpolator if profile is not None else None,
+        'backend': 'cartesian_linear_ik' if cartesian_linear_timing else 'continuous_precomputed',
+        'path_interpolator': 'cartesian_line' if cartesian_linear_timing else profile.interpolator if profile is not None else None,
         'collision_fallback': collision_fallback, 'max_velocity': velocity.tolist(),
         'corner_slowdown': corner_slowdown,
         'max_acceleration': acceleration.tolist(), 'max_jerk': max_jerk,
@@ -183,6 +299,7 @@ def prepare_continuous_trajectory(trajectory, move_request, *, collision_checker
             key: value - cache_before.get(key, 0)
             for key, value in (getattr(collision_checker, 'path_validation_cache_stats', {}) or {}).items()
         },
+        **linear_timing_diagnostics,
     }
     if local_timing:
         sample_dt = duration / (len(references) - 1)

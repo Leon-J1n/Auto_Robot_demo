@@ -15,7 +15,7 @@ from collision.backends.simplatform_fcl import CollisionResult
 from execution import ExecutionBackendRegistry, SceneResourceCoordinator, SceneStateSynchronizer
 from execution.resources import component, pose_matrix
 from demo.output_layout import prepare_output, command_view, summary_view, write_metrics, output_lock, write_command_result
-from atomic_action.perception.vlm_estimate.timing import command_timing_scope, start_command, stamp_command
+from skills.atomic_action.perception.vlm_estimate.timing import command_timing_scope, start_command, stamp_command
 
 ROOT = Path(__file__).resolve().parents[1]
 if os.name == 'nt':
@@ -198,6 +198,8 @@ def command_target_name(command, scene):
 def step_message(command, *, success, error=None, stage=None, target_name=None, status=None):
     """Concise Chinese outcome for the two-line command progress display."""
     target = target_name if target_name is not None else command['parameters'].get('target')
+    if success and status == 'skipped' and command['skill_name'] == 'approach':
+        return f"跳过预接近 {target}，下一步从当前位置抓取"
     if success and status != 'suspend':
         if command['skill_name'] in {'move_to', 'put', 'approach'}:
             relation = command['parameters'].get('relation', 'at')
@@ -373,15 +375,89 @@ def _print_command_timing(row):
     """Print all motion preparation, excluding VLM calls and execution."""
     planning_s = _command_planning_time(row)
     row['planning_preparation_s'] = planning_s
-    parts = [f"timing|command={row.get('command_id', 'unknown')}",
-             f"planning={planning_s:.3f}s"]
     warmup_s = _command_curobo_warmup_time(row)
+    _print_timing(row.get('command_id', 'unknown'), planning_s, warmup_s, _command_vlm_request_time(row))
+
+
+def _print_timing(command_id, planning_s, warmup_s, vlm_request_s):
+    parts = [f"timing|command={command_id}", f"planning={planning_s:.3f}s"]
     if warmup_s is not None:
         parts.append(f'curobo_warmup={warmup_s:.3f}s')
-    vlm_request_s = _command_vlm_request_time(row)
     if vlm_request_s is not None:
         parts.append(f'vlm_request={vlm_request_s:.3f}s')
     print('|'.join(parts), flush=True)
+
+
+class _TaskConsole:
+    def __init__(self, originals, expanded, owners):
+        self.total = len(originals)
+        self.groups = {}
+        offset = 0
+        for number, parent in enumerate(originals, 1):
+            first = expanded[offset]
+            owner = owners.get(first['command_id'])
+            steps = owner.steps if owner else [first]
+            for step in steps:
+                self.groups[step['command_id']] = (number, parent, owner)
+            offset += len(steps)
+        self.number = None
+        self.owner = None
+
+    def start(self, command, scene):
+        number, parent, self.owner = self.groups[command['command_id']]
+        self.failure_printed = False
+        if number == self.number:
+            return
+        self.number = number
+        self.parent = parent
+        self.planning = 0.
+        self.vlm = self.warmup = None
+        params = parent['parameters']
+        def target(params):
+            return command_target_name({'skill_name': parent['skill_name'], 'parameters': params}, scene)
+        if parent['skill_name'] == 'PickAndPlace':
+            self.target = target(params['PickUp'])
+            label = f"{self.target} → {target(params['PlaceOn'])}"
+        else:
+            self.target = target({'target': params.get('target')}) if self.owner else target(params)
+            label = self.target
+        print(f"[{number}/{self.total}] {parent['skill_name']}({label})", flush=True)
+
+    def account(self, row):
+        self.planning += _command_planning_time(row)
+        warmup = _command_curobo_warmup_time(row)
+        if warmup is not None:
+            self.warmup = (self.warmup or 0.) + warmup
+        vlm = _command_vlm_request_time(row)
+        if vlm is not None:
+            self.vlm = (self.vlm or 0.) + vlm
+
+    def label(self, command, target):
+        skill = command['skill_name']
+        if self.owner and skill in {'push', 'pull', 'lift_up'}:
+            target = self.target
+        return f"{skill}({target})"
+
+    def failed(self, command, target):
+        print(f"failed: {self.label(command, target)}", flush=True)
+        self.failure_printed = True
+
+    def finish(self, command, row, target, error, stage, status):
+        message = step_message(command, success=bool(row.get('success')), error=error,
+                               stage=stage, target_name=target, status=status)
+        if not self.owner:
+            print(message, flush=True)
+            _print_command_timing(row)
+            return
+        self.account(row)
+        if row.get('success') and status != 'suspend':
+            print(f"{'skipped' if status == 'skipped' else 'success'}:  {self.label(command, target)}", flush=True)
+        else:
+            if not self.failure_printed:
+                self.failed(command, target)
+            print(f"error: {message.removeprefix('error|')}", flush=True)
+        if not row.get('success') or command['command_id'] == self.owner.steps[-1]['command_id']:
+            _print_timing(self.parent['command_id'], self.planning, self.warmup, self.vlm)
 
 
 def _run_global_perception(resolver, commands, resources):
@@ -472,8 +548,8 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
     from collision import SimPlatformFCLCollisionChecker
     from planning.trajectory.time_parameterization import prepare_continuous_trajectory
     from services.object_library import ObjectLibraryClient, LocalObjectLibraryService, ObjectLibraryError
-    from atomic_skill.runner import TaskSkillExecutor
-    from demo.interaction.object_library import ObjectLibraryGraspResolver, apply_ols_friction, scene_object_by_id, model_id_for
+    from skills.atomic_skill.runner import TaskSkillExecutor
+    from demo.interaction.object_library import apply_ols_friction, scene_object_by_id, model_id_for
 
     run_started = perf_counter()
     task = json.loads(Path(command_file).read_text(encoding='utf-8'))
@@ -483,6 +559,10 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
     commands = task.get('commands')
     if not isinstance(commands, list) or not commands:
         raise ValueError('commands must be a non-empty array')
+    from skills.task_skill import Close, PickUp, PlaceOn, expand_tasks
+    commands, handle_tasks, phase_tasks, transfer_tasks = expand_tasks(commands)
+    transfer_steps = {step: task for task in transfer_tasks.values() for step in task.step_indices}
+    console = _TaskConsole(task['commands'], commands, {**phase_tasks, **handle_tasks, **transfer_steps})
     visual_estimates = infer_visual_targets(commands)
     visual_command_point_types = infer_command_point_types(commands)
     visual_place_cycles = infer_command_place_cycles(commands)
@@ -526,7 +606,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
     active_target_name = None
     row = None
     try:
-        resources = coordinator.resolve(task, backend_name)
+        resources = coordinator.resolve({**task, 'commands': commands}, backend_name)
         if collision_model is not None:
             # Explicit execution-only selection of two supported collision
             # representations. Never change the authored Scene or safety policy.
@@ -542,9 +622,6 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             'trajectory': dict(resources.scene['trajectory']),
         }
         blackboard.register_scene(resources.scene)
-        commands = task.get('commands')
-        if not isinstance(commands, list) or not commands:
-            raise ValueError('commands must be a non-empty array')
         demo_fallback_ignore_collisions = any(
             bool(command.get('parameters', {}).get('demo_ignore_fallback_collisions'))
             for command in commands if isinstance(command, dict)
@@ -588,7 +665,10 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                 grasp_options = parameters.get('grasp')
                 if isinstance(grasp_options, dict) and 'mode' in grasp_options:
                     raise ValueError(f'{skill} no longer accepts grasp.mode')
-            if skill in {'push', 'pull'} or parameters.get('link'):
+            if skill == 'pick' and parameters.get('link'):
+                from demo.interaction.requests import body_name
+                body_name(resources, parameters)
+            elif skill in {'push', 'pull'} or parameters.get('link'):
                 if skill in {'pick', 'put'}:
                     raise ValueError('Mechanisms use move/grasp/push/pull/release, not pick/put retreat sequences')
                 from demo.interaction.requests import body_name
@@ -601,6 +681,15 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                 object_commands.add(cid)
             if skill in {'grasp', 'release'}:
                 scene_object_by_id(resources.scene, target)
+        # Standalone object motions also resolve a grasp pose.
+        for command in commands:
+            key = str(command['command_id'])
+            if command['command_id'] in object_commands and visual_command_point_types[key] is None:
+                visual_command_point_types[key] = 'grasp'
+                target = command['parameters']['target']
+                if not any(str(item['target_id']) == str(target) and item['point_type'] == 'grasp'
+                           for item in visual_estimates):
+                    visual_estimates.append({'target_id': target, 'point_type': 'grasp', 'camera_id': 'global'})
         if object_commands:
             stage = 'object_library_initialization'
             config = resources.scene.get('object_library', {})
@@ -611,10 +700,10 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                 object_library_url = local_service.url
                 # Keep the demo progress display limited to command outcomes.
                 local_service.server.RequestHandlerClass.log_message = lambda *_args: None
-            resolver = ObjectLibraryGraspResolver(ObjectLibraryClient(
-                object_library_url or config.get('base_url', 'http://127.0.0.1:8000'), uid=config.get('uid', 0)), blackboard=blackboard)
+            client = ObjectLibraryClient(object_library_url or config.get('base_url', 'http://127.0.0.1:8000'),
+                                         uid=config.get('uid', 0))
             try:
-                apply_ols_friction(resources, resolver.client, blackboard)
+                apply_ols_friction(resources, client, blackboard)
             except ObjectLibraryError as exc:
                 # A scene's default loopback URL is a convenience, not an
                 # external-service requirement. If no URL was explicitly
@@ -628,9 +717,8 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                 local_service = LocalObjectLibraryService()
                 object_library_url = local_service.url
                 local_service.server.RequestHandlerClass.log_message = lambda *_args: None
-                resolver = ObjectLibraryGraspResolver(ObjectLibraryClient(
-                    object_library_url, uid=config.get('uid', 0)), blackboard=blackboard)
-                apply_ols_friction(resources, resolver.client, blackboard)
+                client = ObjectLibraryClient(object_library_url, uid=config.get('uid', 0))
+                apply_ols_friction(resources, client, blackboard)
         ref = component(resources.robot_object, 'RobotModelRef')
         stage = 'planning_initialization'
         # Created without importing/constructing MuJoCo; planning does not need runtime geometry.
@@ -657,14 +745,24 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             backend.load(resources, output / 'runtime' / backend_name, camera_scene_json=resources.scene_file)
             from demo.interaction.vlm_grasp import VLMGraspResolver
             resolver = VLMGraspResolver(
-                resolver.client, blackboard, backend,
+                client, blackboard, backend,
                 visual_targets=visual_estimates,
                 command_point_types=visual_command_point_types,
                 command_place_cycles=visual_place_cycles,
                 command_place_parameters=visual_place_parameters,
             )
-            from demo.interaction.visual_targets import picks_for_push
+            from demo.interaction.visual_targets import infer_operation_ids, picks_for_push
             resolver.closing_grasps = picks_for_push(commands)
+            bindings = infer_operation_ids(commands)
+            resolver.operation_ids = bindings
+            for cmd in commands:
+                params = cmd['parameters']
+                if cmd['skill_name'] in {'pick', 'approach'} and params.get('link'):
+                    from demo.interaction.requests import body_name
+                    body_name(resources, params)
+                    key = bindings.get(str(cmd['command_id']), str(cmd['command_id']))
+                    if resolver.handle_links.setdefault(key, params['link']) != params['link']:
+                        raise ValueError('Approach and pick specify different handle links')
             report['grasp_localization_attempts'] = resolver.grasp_attempts
         else:
             backend.load(resources, output / 'runtime' / backend_name)
@@ -706,9 +804,9 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             finally:
                 backend.set_object_pose(name, **original)
                 sync.sync(backend, kin, checker)
-        from atomic_action.motion.move_linear.action import MoveLinearAction
-        from atomic_action.motion.move_joint.action import MoveJointAction
-        from atomic_action.motion.move_circular.action import MoveCircularAction
+        from skills.atomic_action.motion.move_linear.action import MoveLinearAction
+        from skills.atomic_action.motion.move_joint.action import MoveJointAction
+        from skills.atomic_action.motion.move_circular.action import MoveCircularAction
         startup_frames = [backend.get_state()]
         if component(resources.robot_object, 'GripperModel'):
             backend.set_frame_callback(startup_frames.append)
@@ -770,6 +868,16 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             # happens before action validation. Treat omitted values as auto.
             # CPU auto keeps direct -> RRT. GPU auto uses cuRobo without a CPU
             # fallback; explicit per-request planner choices remain authoritative.
+            transfer = transfer_steps.get(active_command['command_id']) if active_command else None
+            if transfer is not None:
+                phase = transfer.segment_name(active_command['command_id'])
+                action = motion_actions[transfer.segments[phase][0]['motion']['path_type']]
+                return transfer.run_segment(phase, backend, action)
+            handle_task = handle_tasks.get(active_command['command_id']) if active_command else None
+            if handle_task is not None and active_command['skill_name'] != 'retreat':
+                phase = active_command['skill_name']
+                action = motion_actions[handle_task.segments[phase][0]['motion']['path_type']]
+                return handle_task.run_segment(phase, task_executor, action, request)
             if _use_curobo(request, gpu=gpu):
                 curobo_result = curobo_action.execute(request)
                 return curobo_result
@@ -868,7 +976,13 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
         with (output / 'trajectories/frames.jsonl').open('w', encoding='utf-8') as frames:
             for frame_state in startup_frames:
                 write_task_frame('setup', 'initial_state', frame_state)
-            for index, command in enumerate(commands, 1):
+            from demo.interaction.grasp_recovery import holding_payload, recovery_target, recover_payload
+            recovery_history = {}
+            recovery_attempts = 0
+            index = 0
+            while index < len(commands):
+                index += 1
+                command = commands[index - 1]
                 command_started = perf_counter()
                 start_command(command['command_id'])
                 active_command = command
@@ -877,7 +991,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                 active_target_name = None
                 active_target_name = command_target_name(command, resources.scene)
                 report['active_command_id'] = command['command_id']
-                print(f"[{index}/{len(commands)}] {command['skill_name']}({active_target_name})", flush=True)
+                console.start(command, resources.scene)
                 backend.set_status(f"{command['command_id']} | Planning / {command['skill_name']}")
                 stage = 'state_sync'
                 with sync.command_state(backend, kin, checker) as state:
@@ -887,12 +1001,15 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                     backend.set_frame_callback(lambda frame_state: write_task_frame(
                         command['command_id'], report['active_substep'], frame_state))
                     row = {'command_id': command['command_id'], 'skill_name': command['skill_name']}
+                    phase_task = phase_tasks.get(command['command_id'])
+                    task_executor.transfer_task = transfer_steps.get(command['command_id'])
+                    backend.approach_candidate_cost = None
                     parameters = command['parameters']
                     mechanism = command['skill_name'] not in {'push', 'pull'} and bool(parameters.get('link'))
                     backend.contact_target = None
                     backend.contact_target_object_id = None
                     backend.grasp_motion_phase = False
-                    if mechanism:
+                    if mechanism and command['skill_name'] != 'pick':
                         from demo.interaction.requests import body_name
                         backend.contact_target = body_name(resources, parameters) if parameters.get('allow_contact') else None
                     elif command['skill_name'] == 'pick':
@@ -903,8 +1020,8 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                         backend.contact_target_object_id = parameters.get('target')
                     if command['skill_name'] in {'push', 'pull'}:
                         stage = 'pull_push'
-                        from atomic_skill.pull import CommandPullExecutor
-                        from atomic_skill.push import CommandPushExecutor
+                        from skills.atomic_skill.pull import CommandPullExecutor
+                        from skills.atomic_skill.push import CommandPushExecutor
                         executor_type = CommandPullExecutor if command['skill_name'] == 'pull' else CommandPushExecutor
                         orchestrator = executor_type(
                             resources=resources, backend=backend, kinematics=kin,
@@ -918,23 +1035,172 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                         verify_command_grasp(backend, row)
                     elif command['skill_name'] in {'move_to', 'lift_up', 'put_down', 'shift_down', 'grasp', 'release', 'approach', 'retreat', 'pick', 'put', 'pour'}:
                         try:
-                            task_executor.execute(command, index, state, row)
+                            handle_task = handle_tasks.get(command['command_id'])
+                            if handle_task and command['skill_name'] == 'approach':
+                                task_executor.stage = f"{type(handle_task).__name__.lower()}_planning"
+                                planning_started = perf_counter()
+                                try:
+                                    if isinstance(handle_task, Close):
+                                        progress_path = output / 'metrics' / 'close_search.log'
+                                        progress_path.parent.mkdir(parents=True, exist_ok=True)
+                                        with progress_path.open('a', encoding='utf-8') as progress:
+                                            handle_task.plan(task_executor, command, state, progress_log=progress)
+                                    else:
+                                        handle_task.plan(task_executor, command, state)
+                                finally:
+                                    row['target_preparation_s'] = perf_counter() - planning_started
+                                task_executor.stage = 'approach'
+                                if 'approach' not in handle_task.segments:
+                                    row.update(success=True, status='skipped', skipped=True,
+                                               reason='pick_planned_from_current_joints',
+                                               target_resolution=handle_task.resolved, substeps=[])
+                                else:
+                                    request = handle_task.segments['approach'][0]
+                                    result = execute_motion(request)
+                                    result.get('execution_result', {}).pop('frames', None)
+                                    row.update(result, target_resolution=handle_task.resolved,
+                                               substeps=[{'phase': 'approach', 'request': request, **result}])
+                            elif handle_task and command['skill_name'] == 'pick':
+                                task_executor.execute(command, index, state, row,
+                                    prepared_pick=(handle_task.resolved, handle_task.segments['pick'][0]))
+                            elif handle_task and command['skill_name'] == 'retreat':
+                                from skills.atomic_skill.retreat import retreat_contact_policy
+                                from planning.common.errors import PlanningError
+                                task_executor.stage = 'retreat'
+                                request, timed = handle_task.segments['retreat']
+                                path_type = request['motion']['path_type']
+                                distance = timed['diagnostics']['retreat_distance_m']
+                                row['planned_retreat_distance_m'] = distance
+                                before = backend.physics_steps
+                                try:
+                                    with retreat_contact_policy(checker, linear=path_type == 'linear'):
+                                        result = handle_task.run_segment('retreat', task_executor,
+                                                                         motion_actions[path_type])
+                                except PlanningError as exc:
+                                    if backend.physics_steps != before:
+                                        raise
+                                    # Release or an early stroke completion can shift the start.
+                                    # Use the normal retreat search from the actual released scene.
+                                    row['retreat_replan_reason'] = str(exc)
+                                    retry = dict(command, parameters=dict(command['parameters'],
+                                                                          _preferred_distance_m=distance))
+                                    task_executor.execute(retry, index, state, row)
+                                else:
+                                    result['execution_result'].pop('frames', None)
+                                    row.update(result, successful_distance_m=distance)
+                            elif task_executor.transfer_task is not None:
+                                task_executor.execute(command, index, state, row)
+                            elif isinstance(phase_task, PickUp) and command['skill_name'] in {'approach', 'pick'}:
+                                task_executor.execute(command, index, state, row,
+                                    candidate_validator=phase_task.lift_validator(kin))
+                            elif (isinstance(phase_task, PlaceOn) and task_executor.transfer_task is None
+                                  and command['skill_name'] in {'approach', 'put'}):
+                                task_executor.execute(command, index, state, row,
+                                    candidate_validator=phase_task.descent_validator(resources, kin, checker,
+                                        start=state['joints'] if command['skill_name'] == 'put' else None))
+                            else:
+                                task_executor.execute(command, index, state, row)
                         except Exception as exc:
-                            clear_detach = getattr(checker, 'clear_detach_contacts', None)
-                            if callable(clear_detach):
-                                clear_detach()
                             stage = task_executor.stage
-                            row.setdefault('success', False)
+                            row.update(success=False, status='error')
                             row['error'] = error_from_exception(exc, stage=stage, existing=row.get('error'))
-                            row['wall_s'] = perf_counter() - command_started
-                            _write_command_planning_timing(output, index, row)
-                            report['steps'].append(row)
-                            _write_command_report(output, index, row)
-                            raise
                         clear_detach = getattr(checker, 'clear_detach_contacts', None)
                         if callable(clear_detach):
                             clear_detach()
                         stage = task_executor.stage
+                name = recovery_target(command, row, active_target_name)
+                if name:
+                    obj = next((obj for obj in resources.scene['objects']
+                                if obj['object_name_in_scene'] == name), None)
+                    if obj is not None:
+                        console.failed(command, active_target_name)
+                        target = obj['object_id_in_scene']
+                        previous_pick = next((cmd for cmd in reversed(commands[:index])
+                            if cmd['skill_name'] == 'pick' and str(cmd['parameters']['target']) == str(target)), None)
+                        pick = previous_pick['parameters'] if previous_pick else {'target': target}
+                        pickup = phase_tasks.get(previous_pick['command_id']) if previous_pick else None
+                        distance = pickup.distance if isinstance(pickup, PickUp) else .05
+                        if command['skill_name'] in {'lift_up', 'pick'}:
+                            distance = 0.
+
+                        recovered_grasp = None
+                        pickup_transfer = (transfer_tasks.get(pickup.steps[0]['command_id'])
+                                           if isinstance(pickup, PickUp) else None)
+
+                        def recovery_action(step):
+                            nonlocal active_command
+                            nonlocal recovered_grasp
+                            active_command = step
+                            backend.contact_target = name if step['skill_name'] == 'pick' else None
+                            backend.contact_target_object_id = target if backend.contact_target else None
+                            backend.grasp_motion_phase = False
+                            backend.approach_candidate_cost = None
+                            subrow = dict(command_id=step['command_id'], skill_name=step['skill_name'])
+                            phase = {'approach': 0, 'pick': 1, 'lift_up': 2}.get(step['skill_name'])
+                            transfer = pickup_transfer if phase is not None else None
+                            previous_task = task_executor.transfer_task
+                            with sync.command_state(backend, kin, checker) as fresh:
+                                try:
+                                    if transfer:
+                                        transfer.step_indices[step['command_id']] = phase
+                                        transfer_steps[step['command_id']] = transfer
+                                        task_executor.transfer_task = transfer
+                                    retry_grasp = step['skill_name'] in {'approach', 'pick'}
+                                    validator = pickup.lift_validator(kin) if retry_grasp and isinstance(pickup, PickUp) and not transfer else None
+                                    result = task_executor.execute(step, index, fresh, subrow, candidate_validator=validator)
+                                    if step['skill_name'] == 'pick' and result.get('success'):
+                                        recovered_grasp = result['grasp_result']
+                                    return result
+                                except Exception as exc:
+                                    subrow.update(success=False, error=error_from_exception(
+                                        exc, stage=task_executor.stage, existing=subrow.get('error')))
+                                    return subrow
+                                finally:
+                                    if console.owner:
+                                        console.account(subrow)
+                                    if transfer:
+                                        del transfer.step_indices[step['command_id']], transfer_steps[step['command_id']]
+                                        task_executor.transfer_task = previous_task
+                                    clear = getattr(checker, 'clear_detach_contacts', None)
+                                    if callable(clear):
+                                        clear()
+
+                        def sense(prefix, target):
+                            blackboard.clear_visual_grasp(name)
+                            for phase in ('sense', 'approach', 'pick'):
+                                resolver.operation_ids[prefix + '.' + phase] = prefix
+                            resolver.set_command_context(prefix + '.sense')
+                            resolver.resolve(target, resources, sync.sync(backend, kin, checker))
+
+                        def held(expected):
+                            return holding_payload(backend.gripper_controller, expected)
+
+                        try:
+                            recovery_attempts, actions, failure = recover_payload(name, pick, distance,
+                                recovery_attempts + 1, recovery_action, sense, held, command['command_id'],
+                                on_attempt=lambda n: print(f"recovery: {command['skill_name']}.recovery{n}", flush=True))
+                        finally:
+                            active_command = command
+                        recovery_history.setdefault(command['command_id'], []).append(
+                            dict(loss=row.get('error'), actions=actions))
+                        if failure:
+                            row.update(success=False, status='error', error=failure)
+                        elif command['skill_name'] == 'pick':
+                            row.update(success=True, status='completed', error=None, grasp_result=recovered_grasp)
+                        else:
+                            # Returning home invalidates the place prepoint. Rebuild it before descent.
+                            if console.owner:
+                                console.account(row)
+                            index -= 1
+                            if (command['skill_name'] == 'put' and index > 0
+                                    and commands[index - 1]['skill_name'] == 'approach'
+                                    and commands[index - 1]['parameters']['target'] == command['parameters']['target']):
+                                index -= 1
+                            continue
+                if command['command_id'] in recovery_history:
+                    row['grasp_recovery'] = recovery_history[command['command_id']]
+                if row.get('success') and command['skill_name'] in {'put', 'release'}:
+                    recovery_attempts = 0
                 display_status = row.get('status')
                 display_error = row.get('error')
                 # Temporary best-effort mode: preserve the original suspend
@@ -952,10 +1218,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                 _write_command_planning_timing(output, index, row)
                 report['steps'].append(row)
                 _write_command_report(output, index, row)
-                print(step_message(command, success=bool(row.get('success')),
-                                   error=display_error, stage=stage,
-                                   target_name=active_target_name, status=display_status), flush=True)
-                _print_command_timing(row)
+                console.finish(command, row, active_target_name, display_error, stage, display_status)
                 active_step_logged = True
                 if not row.get('success'):
                     report.update(final_state=backend.get_state(), frame_count=frame_index,
@@ -984,10 +1247,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             if not any(step.get('command_id') == active_command.get('command_id')
                        for step in report['steps']):
                 report['steps'].append(row)
-            print(step_message(active_command, success=False,
-                               error=error,
-                               stage=stage, target_name=active_target_name), flush=True)
-            _print_command_timing(row)
+            console.finish(active_command, row, active_target_name, error, stage, row.get('status'))
             active_step_logged = True
         elif active_command is None:
             initial_error = error_from_exception(exc, stage=stage)

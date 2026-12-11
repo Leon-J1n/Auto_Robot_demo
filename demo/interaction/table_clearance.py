@@ -2,6 +2,7 @@
 import mujoco
 import numpy as np
 
+from collision.planning_policy import FINGER_PAD_BODIES
 from execution.backends.mujoco.gripper_controller import BindingGripperController
 
 
@@ -119,6 +120,8 @@ def gripper_clearance(runtime, floor_z):
         if not (model.geom_contype[geom] or model.geom_conaffinity[geom]):
             continue
         body = int(model.geom_bodyid[geom])
+        if mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, body) in FINGER_PAD_BODIES:
+            continue
         ancestor, is_tool = body, False
         while ancestor > 0:
             name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, ancestor) or ''

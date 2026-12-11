@@ -9,9 +9,9 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from demo.run_demo import _use_curobo
-from atomic_skill.approach import PoseSearchExecutor
-from atomic_skill.pick import DemoInteractionPick
-from atomic_skill.runner import TaskSkillExecutor
+from skills.atomic_skill.approach import PoseSearchExecutor
+from skills.atomic_skill.pick import DemoInteractionPick
+from skills.atomic_skill.runner import TaskSkillExecutor
 from demo.interaction.object_library import GraspResolutionError, ObjectLibraryGraspResolver
 from libraries.curobo.linear import (LinearCandidateRejected, line_targets,
                                      search_ik_branches, search_linear_targets,
@@ -29,14 +29,14 @@ class DeferredGraspTests(unittest.TestCase):
         pose = np.eye(4).tolist()
         selected = {'selected': {'grasp_index': 0, 'world_from_control': pose},
                     'control_from_grasp': pose, 'contact_validation_deferred': True}
-        executor.resolver = SimpleNamespace(resolve=Mock(), select_approach=Mock(return_value=selected),
+        executor.resolver = SimpleNamespace(resolve=Mock(return_value={}), select_approach=Mock(return_value=selected),
                                             remember_selection=Mock())
 
         def move(*args):
             executor.resolver.remember_selection.assert_called_once_with(selected)
             return {'success': True}
 
-        with patch('atomic_skill.runner.PoseSearchExecutor') as pose_search:
+        with patch('skills.atomic_skill.runner.PoseSearchExecutor') as pose_search:
             pose_search.return_value.run.side_effect = move
             result = executor._execute_pose_search_inner(
                 {'skill_name': 'approach', 'parameters': {'target': 'apple'}}, {'joints': []}, {})
@@ -65,7 +65,7 @@ class DeferredGraspTests(unittest.TestCase):
         with self.assertRaises(GraspResolutionError):
             ObjectLibraryGraspResolver.select_approach(resolved, checker, grasp_index=0)
 
-    def test_deferred_pick_submits_only_hard_linear_contact(self):
+    def test_deferred_pick_prefers_linear_then_joint_to_same_pose(self):
         pose = np.eye(4)
         adapter = DemoInteractionPick(None, None, None, None, None)
         resolution = {'contact_validation_deferred': True}
@@ -80,7 +80,10 @@ class DeferredGraspTests(unittest.TestCase):
         parts, _ = adapter.prepare({}, {}, deferred_grasp_index=0)
         self.assertEqual(received, [0])
         self.assertEqual(len(parts), 1)
-        self.assertNotIn('direct_pick_fallback', parts[0])
+        fallback = parts[0]['direct_pick_fallback']
+        self.assertEqual(fallback['motion']['path_type'], 'joint')
+        self.assertEqual(fallback['planning']['planner_type'], 'direct')
+        self.assertEqual(fallback['target'], base['target'])
         self.assertEqual(parts[0]['request']['motion'],
                          {'path_type': 'linear', 'path_constraint': 'hard', 'phase': 'contact'})
 

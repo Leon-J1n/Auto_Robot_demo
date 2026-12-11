@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import unittest
 import numpy as np
 
-from atomic_action.motion.common.utils.validation import validate_move_request
-from atomic_action.motion.common.strategies import LinearMove
+from skills.atomic_action.motion.common.utils.validation import validate_move_request
+from skills.atomic_action.motion.common.strategies import LinearMove
 from kinematics.core.contracts import IKResult
 
 

@@ -47,14 +47,15 @@ class CollisionFreePlanner:
         path_request: Mapping[str, Any],
         move_request: Mapping[str, Any],
         context: Mapping[str, Any],
+        *, geometry_only=False, seed_path=None,
     ) -> Any:
         proxy = getattr(self.collision_checker, 'planning_proxy', None)
         if proxy is None:
-            return self._plan(path_request, move_request, context)
+            return self._plan(path_request, move_request, context, geometry_only=geometry_only, seed_path=seed_path)
         started = time.perf_counter()
         cache_before = {name: proxy.stats[name] for name in ('builds', 'structure_hits', 'state_refreshes')}
         with proxy.query_scope():
-            trajectory = self._plan(path_request, move_request, context)
+            trajectory = self._plan(path_request, move_request, context, geometry_only=geometry_only, seed_path=seed_path)
         elapsed = time.perf_counter() - started
         stages = trajectory['diagnostics']['planning_stages_s']
         stages['proxy_state_guards'] = max(0., elapsed - trajectory['planning_time'])
@@ -68,6 +69,7 @@ class CollisionFreePlanner:
         path_request: Mapping[str, Any],
         move_request: Mapping[str, Any],
         context: Mapping[str, Any],
+        *, geometry_only=False, seed_path=None,
     ) -> Any:
         if move_request["motion"]["path_constraint"] == "hard" and path_request["path_type"] != "joint":
             raise PlanningError("A hard Cartesian path cannot be relaxed for collision avoidance.", code="PATH_CONSTRAINT_INFEASIBLE", recoverable=True)
@@ -103,10 +105,15 @@ class CollisionFreePlanner:
         cache_scope = getattr(self.collision_checker, 'planning_cache', nullcontext)
         with cache_scope():
             rng = np.random.default_rng(17)
-            path = None
+            path = seed_path
             search_started = time.perf_counter()
-            for _ in range(attempts):
-                path = self._rrt_connect(start, goal, deadline, rng, safety_distance)
+            carry = path_request.get('carry_tilt')
+            limit = carry.approach_limit(goal) if carry else None
+            def accepts(edge):
+                return carry.score(edge)[1] <= limit
+            edge_options = {'accepts': accepts} if carry else {}
+            for _ in range(attempts if path is None else 0):
+                path = self._rrt_connect(start, goal, deadline, rng, safety_distance, **edge_options)
                 if path is not None:
                     break
             if path is None:
@@ -116,10 +123,16 @@ class CollisionFreePlanner:
                     details={"planner": "rrt_connect", "attempts": attempts, "planning_time": float(move_request["planning"]["planning_time"])},
                 )
             search_s = time.perf_counter() - search_started
+            if geometry_only:
+                return dict(planner=self.planner_id, waypoints=np.asarray(path).tolist(),
+                            planning_time=time.perf_counter() - started,
+                            diagnostics={'planning_stages_s': {'rrt_search': search_s}})
             raw_metrics = _path_metrics(path)
             shortcut_diagnostics: dict[str, Any] = {}
             shortcut = self._shortcut(path, rng, safety_distance, iterations=120, diagnostics=shortcut_diagnostics)
-            if preference_for(self.kinematics) is not None and path_cost(self.kinematics, shortcut) > path_cost(self.kinematics, path) + 1e-9:
+            if carry and not accepts(shortcut):
+                shortcut_diagnostics.update(carry_tilt_preserved=True)
+            elif preference_for(self.kinematics) is not None and path_cost(self.kinematics, shortcut) > path_cost(self.kinematics, path) + 1e-9:
                 shortcut_diagnostics.update(arm_posture_preserved=True)
             else:
                 path = shortcut
@@ -132,7 +145,10 @@ class CollisionFreePlanner:
                 safety_distance=safety_distance,
             )
             trajopt_diagnostics["elapsed_s"] = time.perf_counter() - trajopt_started
-            if preference_for(self.kinematics) is not None and path_cost(self.kinematics, optimized_path) > path_cost(self.kinematics, trajopt_seed) + 1e-9:
+            if carry and not accepts(optimized_path):
+                optimized_path = trajopt_seed
+                trajopt_diagnostics.update(applied=False, carry_tilt_preserved=True)
+            elif preference_for(self.kinematics) is not None and path_cost(self.kinematics, optimized_path) > path_cost(self.kinematics, trajopt_seed) + 1e-9:
                 optimized_path = trajopt_seed
                 trajopt_diagnostics.update(applied=False, arm_posture_preserved=True)
         waypoints = _densify(optimized_path, 0.04)
@@ -493,16 +509,16 @@ class CollisionFreePlanner:
             result.append(current)
         return result
 
-    def _rrt_connect(self, start: np.ndarray, goal: np.ndarray, deadline: float, rng: np.random.Generator, safety_distance: float) -> list[np.ndarray] | None:
+    def _rrt_connect(self, start: np.ndarray, goal: np.ndarray, deadline: float, rng: np.random.Generator, safety_distance: float, *, accepts=None) -> list[np.ndarray] | None:
         tree_a = _Tree(start)
         tree_b = _Tree(goal)
         swapped = False
         while time.perf_counter() < deadline:
             sample = self._sample_joint_configuration(goal, rng)
-            new_index = self._extend_once(tree_a, sample, safety_distance)
+            new_index = self._extend_once(tree_a, sample, safety_distance, accepts=accepts)
             if new_index is not None:
                 target = tree_a.nodes[new_index]
-                connected_index = self._connect(tree_b, target, safety_distance)
+                connected_index = self._connect(tree_b, target, safety_distance, accepts=accepts)
                 if connected_index is not None and np.linalg.norm(tree_b.nodes[connected_index] - target) < 1e-6:
                     path_a = tree_a.path(new_index)
                     path_b = tree_b.path(connected_index)
@@ -523,7 +539,7 @@ class CollisionFreePlanner:
             sample = min(candidates, key=posture.penalty)
         return sample
 
-    def _extend_once(self, tree: "_Tree", target: np.ndarray, safety_distance: float) -> int | None:
+    def _extend_once(self, tree: "_Tree", target: np.ndarray, safety_distance: float, *, accepts=None) -> int | None:
         distances = [np.linalg.norm(node - target) for node in tree.nodes]
         parent = int(np.argmin(distances))
         source = tree.nodes[parent]
@@ -532,14 +548,16 @@ class CollisionFreePlanner:
         if distance < 1e-9:
             return parent
         candidate = target.copy() if distance <= 0.16 else source + delta / distance * 0.16
+        if accepts and not accepts([source, candidate]):
+            return None
         if self.collision_checker.check_path([source, candidate], resolution=self.rrt_resolution_rad, safety_distance=safety_distance).in_collision:
             return None
         return tree.add(candidate, parent)
 
-    def _connect(self, tree: "_Tree", target: np.ndarray, safety_distance: float) -> int | None:
+    def _connect(self, tree: "_Tree", target: np.ndarray, safety_distance: float, *, accepts=None) -> int | None:
         last = None
         for _ in range(80):
-            last = self._extend_once(tree, target, safety_distance)
+            last = self._extend_once(tree, target, safety_distance, accepts=accepts)
             if last is None:
                 return None
             if np.linalg.norm(tree.nodes[last] - target) < 1e-6:

@@ -413,7 +413,7 @@
 
 ## 推、拉编排模块
 
-统一运行器按命令选择 `atomic_skill/pull.py::CommandPullExecutor` 或 `atomic_skill/push.py::CommandPushExecutor`，不再通过一个混合类分支调度。pull 和 push 各自内置所需执行设施；旧共享基类已移除。底层仍共用 `MoveLinearAction`。
+统一运行器按命令选择 `skills/atomic_skill/pull.py::CommandPullExecutor` 或 `skills/atomic_skill/push.py::CommandPushExecutor`，不再通过一个混合类分支调度。pull 和 push 各自内置所需执行设施；旧共享基类已移除。底层仍共用 `MoveLinearAction`。
 
 - **pull**：解析交互位姿 → 求解交互位姿 IK 并静态规划完整推拉轨迹 → 规划并执行 approach；approach 失败时用 _MoveExecutor 直接到交互位姿 → 未抓持时闭合确认 → 执行已准备好的轨迹 → release → retreat。默认直线方向为交互位姿工具 -Z，拉动必须抓持；已有匹配抓持时跳过抓取准备。
 - **push（grasp 模式）**：解析交互位姿 → 求解交互位姿 IK 并静态规划完整 push 轨迹 → 规划并执行 approach；approach 失败时用 _MoveExecutor 直接到交互位姿 → 可选 grasp → 执行已准备好的轨迹 → grasp 成功时执行对应 release → retreat。默认直线方向为交互位姿工具 +Z。
@@ -424,7 +424,7 @@
 
 ## 抓取前的避障降级
 
-pick 保留自己的候选抓取位姿与多距离预接近搜索；pull / 抓持式 push 保留自己的把手接近编排。它们只复用 `atomic_skill/move.py` 的已解析位姿移动能力，不重新查询对象或重新选择抓取点。
+pick 保留自己的候选抓取位姿与多距离预接近搜索；pull / 抓持式 push 保留自己的把手接近编排。它们只复用 `skills/atomic_skill/move_to.py` 的已解析位姿移动能力，不重新查询对象或重新选择抓取点。
 
 - pick 已选抓取位姿有效，但所有预接近点 / 直线接触路径都不可行时，使用 collision_free move 直接到该抓取位姿。后续仍执行原来的抓取、抬升和撤离。put 不自动采用这项抓取降级。
 - pick、pull、抓持式 push 的 approach/contact 实际规划失败时，只有失败阶段是 planning/kinematics/path_generation 且本次尝试没有任何真实物理步，才允许降级。已经执行部分运动、执行异常、超时或位姿验证失败都不自动重试。

@@ -10,6 +10,13 @@ import numpy as np
 CONFIG_PATH = Path(__file__).resolve().parents[2] / 'config' / 'arm_posture.json'
 
 
+JOINT_TRAVEL_BAND_RAD = 9.0
+
+
+def large_joint_displacement(goal, start):
+    return np.abs(np.asarray(goal) - start).sum() >= JOINT_TRAVEL_BAND_RAD
+
+
 class ArmPosturePreference:
     def __init__(self, runtime, config=None):
         self.runtime = runtime

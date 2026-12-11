@@ -362,9 +362,11 @@ class SimPlatformFCLCollisionChecker:
         arm = {h for h, link in self._collider_links.items() if link in self._arm_link_names}
         fixtures = {h for h, name in self._names.items() if name in names}
         pairs = {frozenset((a, b)) for a in arm for b in fixtures if a != b}
-        base = {h for h, link in self._collider_links.items() if link in self._fixed_base_link_names}
+        from collision.planning_policy import FINGER_PAD_BODIES
+        exempt_links = self._fixed_base_link_names | FINGER_PAD_BODIES
+        exempt = {h for h, link in self._collider_links.items() if link in exempt_links}
         environment = set(self._names) - set(self._collider_links)
-        return pairs | {frozenset((a, b)) for a in base for b in environment if a != b}
+        return pairs | {frozenset((a, b)) for a in exempt for b in environment if a != b}
 
     def _to_sdk_joints(self, joints: Sequence[float]) -> np.ndarray:
         values = np.asarray(joints, dtype=float)

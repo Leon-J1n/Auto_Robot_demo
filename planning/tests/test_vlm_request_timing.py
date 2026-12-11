@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from atomic_action.perception.vlm_estimate.estimator import VLMPointEstimator
-from atomic_action.perception.vlm_estimate.timing import command_timing_scope, start_command, stamp_command
+from skills.atomic_action.perception.vlm_estimate.estimator import VLMPointEstimator
+from skills.atomic_action.perception.vlm_estimate.timing import command_timing_scope, start_command, stamp_command
 from demo.run_demo import _print_command_timing
 
 
@@ -50,8 +50,8 @@ class RequestTimingTests(unittest.TestCase):
         def depth(*args, **kwargs):
             clock[0] += 10.  # Local processing must not enter request timing.
             return 1., {}
-        with command_timing_scope(), patch('atomic_action.perception.vlm_estimate.timing.perf_counter',
-                side_effect=lambda: clock[0]), patch('atomic_action.perception.vlm_estimate.estimator.sample_depth', side_effect=depth):
+        with command_timing_scope(), patch('skills.atomic_action.perception.vlm_estimate.timing.perf_counter',
+                side_effect=lambda: clock[0]), patch('skills.atomic_action.perception.vlm_estimate.estimator.sample_depth', side_effect=depth):
             start_command('16')
             def estimate():
                 return estimator.estimate(np.zeros((3, 3, 3), dtype=np.uint8), np.ones((3, 3)),

@@ -8,6 +8,8 @@ from typing import Sequence
 import mujoco
 import numpy as np
 
+from collision.planning_policy import FINGER_PAD_BODIES
+
 
 @dataclass(frozen=True)
 class CollisionResult:
@@ -29,6 +31,10 @@ class MujocoCollisionChecker:
         self.robot_geom_ids = {
             geom_id for geom_id in range(self.model.ngeom)
             if int(self.model.geom_bodyid[geom_id]) in self.robot_body_ids
+        }
+        self.pad_geom_ids = {
+            geom for geom in self.robot_geom_ids
+            if self.model.body(int(self.model.geom_bodyid[geom])).name in FINGER_PAD_BODIES
         }
         controller = getattr(runtime, "gripper_controller", None)
         held_body_id = getattr(controller, "_held_body_id", None)
@@ -67,6 +73,9 @@ class MujocoCollisionChecker:
             if geom1 not in active_robot_geom_ids and geom2 not in active_robot_geom_ids:
                 continue
             if allowed_geom_ids and (geom1 in allowed_geom_ids or geom2 in allowed_geom_ids):
+                continue
+            if ((geom1 in self.pad_geom_ids and self.model.geom_bodyid[geom2] not in self.robot_body_ids)
+                    or (geom2 in self.pad_geom_ids and self.model.geom_bodyid[geom1] not in self.robot_body_ids)):
                 continue
             if self._is_held_object_pad_contact(geom1, geom2, held_geom_ids):
                 continue

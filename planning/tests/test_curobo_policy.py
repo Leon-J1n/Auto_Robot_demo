@@ -83,6 +83,22 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(len(articulated), len(runtime.joint_names))
             self.assertTrue(all(body['kind'] in ('revolute', 'prismatic') for body in articulated))
 
+    def test_pad_world_exemption_in_live_and_exported_policies(self):
+        from collision.planning_policy import FINGER_PAD_BODIES
+        for pad in FINGER_PAD_BODIES:
+            with self.subTest(pad=pad), scene() as (runtime, checker, g):
+                tool_body = runtime.model.geom_bodyid[g('tool')]
+                checker.body_names[tool_body] = pad
+                for held in (None, 'payload'):
+                    runtime.gripper_controller.held_name = held
+                    policy, _ = freeze_policy(checker, [.4], .003)
+                    checker.check([.4], safety_distance=.003)
+                    pairs = {frozenset((a, b)) for a, b, _ in checker._pairs}
+                    for other in ('table', 'pedestal', 'target', 'payload'):
+                        self.assertIsNone(pair_limit(policy, g('tool'), g(other)))
+                        self.assertNotIn(frozenset((g('tool'), g(other))), pairs)
+                    self.assertEqual(pair_limit(policy, g('arm'), g('table')), .003)
+
     def test_arm_pedestal_policy_preserves_tool_payload_and_other_obstacles(self):
         with scene() as (runtime, checker, g), tempfile.TemporaryDirectory() as directory:
             checker._arm_link_names = frozenset({'base', 'arm'})

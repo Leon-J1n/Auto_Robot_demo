@@ -25,7 +25,7 @@ def infer_visual_targets(commands):
         parameters = command.get('parameters', {})
         identity = (str(parameters.get('target')), 'grasp', None)
         settings = {key: parameters[key] for key in
-                    ('grasp_type', 'target_description', 'camera_id', 'link') if key in parameters}
+                    ('grasp_type', 'target_description', 'camera_id',) if key in parameters}
         if settings.get('grasp_type', 'handle') not in {'handle', 'top_down'}:
             raise ValueError('grasp_type must be handle or top_down')
         if identity in configured and configured[identity] != settings:

@@ -11,6 +11,8 @@ from demo.interaction.object_library import GraspResolutionError
 _SIGNS = np.asarray(list(product((-1., 1.), repeat=3)))
 _UP = np.array([0., 0., 1.])
 _CLEARANCE = .003
+_CENTER_OUTWARD_OFFSET_M = .030
+DEFAULT_HELD_OBJECT_HEIGHT_MM = 100.
 
 
 def _subtree(model, root):
@@ -57,54 +59,34 @@ class DrawerOpening:
     @property
     def downward_rotation(self):
         # Grasp Y is jaw opening. Align the fingers across the wide side of the drawer.
-        return np.column_stack((self.axes[0], -self.axes[1], -_UP))
+        return np.column_stack((-self.axes[0], self.axes[1], -_UP))
 
-    def estimate(self, backend, held, control_from_grasp, observed=None):
-        """Align the held object's footprint, allowing for an off-centre grasp."""
-        tcp = backend.get_end_effector_pose()
-        control = np.eye(4)
-        control[:3, :3] = tcp['rotation_matrix']
-        control[:3, 3] = tcp['position']
-        grasp = control @ control_from_grasp
-        if held not in backend.object_ids:
-            raise GraspResolutionError('缺少持物碰撞几何，无法估计抽屉放置深度')
-        geoms = _collision_geoms(backend.model, _subtree(backend.model, backend.object_ids[held]))
-        if not geoms:
-            raise GraspResolutionError('持物没有碰撞几何')
-        vertices = np.concatenate([_world_vertices(backend.model, backend.data, g) for g in geoms])
-        offsets = (vertices - grasp[:3, 3]) @ grasp[:3, :3] @ self.downward_rotation.T @ self.axes.T
-        low, high = offsets.min(axis=0), offsets.max(axis=0)
-        half = (high - low)[:2] / 2
-        minimum = self.lower + half + _CLEARANCE
-        maximum = self.upper - half - _CLEARANCE
+    def estimate(self, observed=None, *, held_object_height_mm=DEFAULT_HELD_OBJECT_HEIGHT_MM):
+        """Choose a point on the active drawer floor without inspecting the payload."""
+        minimum = self.lower + _CLEARANCE
+        maximum = self.upper - _CLEARANCE
         if np.any(minimum > maximum):
-            raise GraspResolutionError(f'抽屉露出口 {self.upper-self.lower} m 无法容纳持物 {2*half} m')
-        xy = (minimum + maximum) / 2
-        if observed is not None:
+            raise GraspResolutionError('活动抽屉露出口过小，无法确定放置点')
+        if observed is None:
+            xy = (minimum + maximum) / 2
+            xy[0] = min(xy[0] + _CENTER_OUTWARD_OFFSET_M, maximum[0])
+        else:
             point = np.array([observed[k] for k in 'xyz'])
             xy = (self.axes @ point)[:2]
             if not (np.all(xy >= minimum) and np.all(xy <= maximum)
                     and self.floor_z - .005 <= point[2] <= self.rim_z):
-                raise GraspResolutionError('视觉点不在活动抽屉可容纳持物的露出口内')
-        center_offset = (high + low)[:2] / 2
-        target = np.r_[xy - center_offset, self.floor_z - low[2]] @ self.axes
-        # Release with the payload centre at or below the lip when depth allows.
-        # Close approaches to the floor unnecessarily bury the fingertips.
+                raise GraspResolutionError('视觉点不在活动抽屉露出口内')
+        target = np.r_[xy, self.floor_z] @ self.axes
         depth = self.rim_z - self.floor_z
-        object_height = high[2] - low[2]
-        first = min(.045, max(.005, depth - object_height / 2 - _CLEARANCE))
-        # A final lip-level release lets the payload settle into the opening
-        # without requiring the gripper housing to pass through a narrow slot.
-        ceiling = min(depth + .01, .09)
-        heights = sorted({float(h) for h in np.arange(first, ceiling, .01)} | {float(ceiling)})
         if depth <= _CLEARANCE or not np.isfinite(target).all():
             raise GraspResolutionError('抽屉底板或释放深度无效')
         return dict(world_point=dict(zip('xyz', map(float, target))), frame='world', point_type='place',
                     position_source='drawer_opening_center' if observed is None else 'drawer_opening_rgbd',
-                    placement_height_candidates_m=heights, drawer_opening=dict(
+                    held_object_height_mm=held_object_height_mm,
+                    placement_height_offset_m=held_object_height_mm / 1000., drawer_opening=dict(
                         joint=self.joint, travel_m=self.travel, axes=self.axes.tolist(),
                         lower=self.lower.tolist(), upper=self.upper.tolist(), floor_z=self.floor_z,
-                        rim_z=self.rim_z, footprint_m=(2 * half).tolist(), held_bottom_offset_m=float(low[2])))
+                        rim_z=self.rim_z))
 
 
 def opened_drawer(backend, name):
@@ -164,3 +146,38 @@ def opened_drawer(backend, name):
     if not rim or np.any(lower >= upper):
         raise GraspResolutionError('活动抽屉没有可确认的露出口')
     return DrawerOpening(model.joint(j).name, moving, abs(delta), axes, lower, upper, float(b[2]), float(min(rim)))
+
+def nearby_release_points(resolved):
+    """Try the cached release first, then bounded neighbours of the original point."""
+    evidence = resolved['visual_estimate']
+    opening = evidence['drawer_opening']
+    axes = np.asarray(opening['axes'])
+    anchor = evidence.get('drawer_search_origin', evidence['world_point'])
+    origin = np.array([anchor[k] for k in 'xyz'])
+    xy = (axes @ origin)[:2]
+    base_height = evidence['held_object_height_mm'] / 1000.
+    source = resolved['candidates'][0]
+    calibration = np.linalg.inv(resolved['control_from_grasp'])
+    pose = np.array(source['world_from_grasp'])
+    seen = {tuple(pose[:3, 3].round(6))}
+    yield resolved
+    offsets = [(x, y, z) for x in (0, -1, 1, -2, 2, -3, 3)
+               for y in (0, -1, 1, -2, 2) for z in (0, 1, 2)]
+    for x, y, z in sorted(offsets, key=lambda d: sum(i*i for i in d)):
+        local = xy + np.array([x, y]) * .01
+        if (np.any(local < np.asarray(opening['lower']) + _CLEARANCE)
+                or np.any(local > np.asarray(opening['upper']) - _CLEARANCE)):
+            continue
+        surface = np.r_[local, opening['floor_z']] @ axes
+        height = base_height + .01*z
+        shifted = pose.copy()
+        shifted[:3, 3] = surface + [0., 0., height]
+        key = tuple(shifted[:3, 3].round(6))
+        if key in seen:
+            continue
+        seen.add(key)
+        candidate = dict(source, world_from_grasp=shifted.tolist(),
+                         world_from_control=(shifted @ calibration).tolist(), placement_height_offset_m=height)
+        yield dict(resolved, candidates=[candidate], visual_estimate=dict(evidence,
+                   drawer_search_origin=anchor, world_point=dict(zip('xyz', surface.tolist())),
+                   placement_height_offset_m=height))

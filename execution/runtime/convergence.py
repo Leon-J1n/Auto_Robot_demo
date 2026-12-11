@@ -2,7 +2,7 @@
 import math
 from copy import deepcopy
 
-from execution.config import cartesian_tolerances
+from execution.config import cartesian_tolerances, joint_goal_tolerance
 
 
 class ContactMonitor:
@@ -60,11 +60,12 @@ class GoalConvergence:
     def __init__(self, *, position_tolerance=None, orientation_tolerance=None):
         self.position_tolerance, self.orientation_tolerance = cartesian_tolerances(
             position_tolerance, orientation_tolerance)
+        self.joint_tolerance = joint_goal_tolerance()
         self.stable_since = None
 
     def update(self, elapsed, *, reference_complete, joint_error, joint_speed,
                position_error, orientation_error, holding_required=False, contact_valid=True):
-        joint_limit = 0.005
+        joint_limit = self.joint_tolerance
         acceptable = (reference_complete and contact_valid
                       and all(math.isfinite(x) for x in
                               (joint_error, joint_speed, position_error, orientation_error))

@@ -6,7 +6,7 @@ import unittest
 
 import numpy as np
 
-from atomic_action.motion.common.action import _MoveExecutor
+from skills.atomic_action.motion.common.action import _MoveExecutor
 from planning import CollisionFreePlanner as DefaultPlanner
 from planning.planners.curobo.collision_free import CollisionFreePlanner
 from planning.common.errors import CollisionPlanningError, PlanningError
