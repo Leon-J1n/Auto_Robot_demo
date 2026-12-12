@@ -7,6 +7,8 @@ import argparse
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from execution.resources.joints import joint_names
+
 import numpy as np
 
 MAGIC = 0x5452414A
@@ -41,7 +43,7 @@ def _pose_default(obj: Mapping[str, Any], robot_id: int, gripper_id: int | None,
                   initial_joints: Iterable[float]) -> list[float]:
     """Return joint defaults in the object's declared order, without v2 padding."""
     driver = _component(obj, "RobotDriver")
-    sequence = driver.get("joint_sequence", ())
+    sequence = joint_names(driver)
     if sequence:
         if int(obj["object_id_in_scene"]) == robot_id:
             values = list(map(float, initial_joints))
@@ -65,7 +67,7 @@ def _frame_pose(state: Mapping[str, Any], name: str, robot_id: int, gripper_id: 
                 gripper_closed_width: float | None = None) -> list[float] | None:
     """Read a joint track (or a plain object's world pose) from measured state."""
     oid = object_ids[name]
-    sequence = driver.get("joint_sequence", ())
+    sequence = joint_names(driver)
     measured = (state.get("scene_driver_joints") or {}).get(str(oid))
     if sequence and measured is not None:
         if not all(joint in measured for joint in sequence):
@@ -204,7 +206,7 @@ def write_traj(path: str | Path, scene: Mapping[str, Any], frames: Iterable[Mapp
     objects = list(scene.get("objects", ()))
     def is_arm(obj: Mapping[str, Any]) -> bool:
         driver = _component(obj, "RobotDriver")
-        if not driver.get("joint_sequence") or driver.get("role") == "passive":
+        if not joint_names(driver) or driver.get("role") == "passive":
             return False
         if _component(obj, "RobotAttachment"):
             return False
@@ -224,7 +226,7 @@ def write_traj(path: str | Path, scene: Mapping[str, Any], frames: Iterable[Mapp
     if len(robots) > 1:
         robots.sort(key=lambda obj: (
             bool(_component(obj, "RobotModelRef")),
-            len(_component(obj, "RobotDriver").get("joint_sequence", ()))),
+            len(joint_names(_component(obj, "RobotDriver")))),
                     reverse=True)
         robots = robots[:1]
     if len(robots) != 1:
@@ -254,7 +256,7 @@ def write_traj(path: str | Path, scene: Mapping[str, Any], frames: Iterable[Mapp
     for oid, obj in sorted(by_id.items()):
         name = str(obj["object_name_in_scene"])
         driver = drivers[name]
-        sequence = driver.get("joint_sequence", ())
+        sequence = joint_names(driver)
         if len(set(sequence)) != len(sequence):
             raise ValueError(f"Duplicate joint names for object {oid}")
         # Attachments follow their parent link in the frontend. Do not replace

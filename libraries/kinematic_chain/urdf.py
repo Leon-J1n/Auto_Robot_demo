@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Mapping, Sequence
 import numpy as np
+from .limits import simulation_joint_range
 from .model import ChainRobotModel, rigid_transform as _rigid_transform, joint_frame as _joint_frame
 
 
@@ -66,7 +67,8 @@ class UrdfRobotModel(ChainRobotModel):
             else:
                 if joint.limit is None or joint.limit.lower is None or joint.limit.upper is None:
                     raise ValueError(f"Revolute joint {joint.name!r} needs lower/upper limits")
-                limit = np.asarray([joint.limit.lower, joint.limit.upper], dtype=float)
+                limit = np.asarray(simulation_joint_range(self._urdf.name, joint.name,
+                                                          joint.limit.lower, joint.limit.upper), dtype=float)
             if limit.shape != (2,) or not np.all(np.isfinite(limit)) or limit[0] > limit[1]:
                 raise ValueError(f"Invalid finite joint limits for {joint.name!r}")
             limits.append(limit)

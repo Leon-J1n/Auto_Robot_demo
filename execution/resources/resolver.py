@@ -7,6 +7,8 @@ from copy import deepcopy
 from contextlib import contextmanager
 import xml.etree.ElementTree as ET
 
+from execution.resources.joints import joint_names
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -130,13 +132,14 @@ def pose_matrix(obj):
     if p.get('parent') is not None:
         raise ValueError('This scene compiler requires world-parented objects')
     if not np.allclose(scale, [1, 1, 1]):
-        # Both FCL and MuJoCo apply scale to rigid geometry, independently of
-        # this rigid pose. URDF link/joint scaling is not implemented.
         asset = component(obj, 'AssetRef').get('asset_path', '')
         shape = component(obj, 'Collider').get('shape')
         supported = shape in {'box', 'cylinder'} or Path(asset).suffix.lower() in {'.obj', '.stl'}
-        if (component(obj, 'RobotModelRef') or component(obj, 'ArticulatedModel')
-                or Path(asset).suffix.lower() == '.urdf' or not supported):
+        uniform_mechanism = (component(obj, 'ArticulatedModel') and Path(asset).suffix.lower() == '.urdf'
+                             and np.allclose(scale, scale[0]))
+        if component(obj, 'ArticulatedModel') or Path(asset).suffix.lower() == '.urdf':
+            supported = uniform_mechanism
+        if component(obj, 'RobotModelRef') or not supported:
             raise ValueError('Scaled articulated or unsupported geometry is not supported')
         if shape == 'cylinder' and not np.isclose(scale[0], scale[1]):
             raise ValueError('Non-uniform cylinder scale is unsupported')
@@ -244,6 +247,24 @@ class SceneResourceCoordinator:
         robots = [o for o in scene['objects'] if component(o, 'RobotModelRef')]
         if len(robots) != 1:
             raise ValueError('Exactly one robot is supported by this runner')
+        config = scene.get('scene_config')
+        if config is not None:
+            arms = config.get('arms')
+            if config.get('arm_count') != 1 or not isinstance(arms, list) or len(arms) != 1:
+                raise ValueError('Only scenes with a single configured arm are supported')
+            binding = arms[0]
+            if (binding.get('arm_name') != 'arm1' or binding.get('arm_in_robot') != 'arm1'
+                    or binding.get('object_id_in_scene') != robots[0]['object_id_in_scene']):
+                raise ValueError('Invalid arm1 binding to the scene robot instance')
+        for command in task.get('commands', []):
+            arm = command.get('arm', 'single')
+            if arm != 'arm1' and (config is not None or arm != 'single'):
+                raise ValueError(f"Command {command.get('command_id')} requires arm=arm1")
+            command['arm'] = 'arm1'
+        for obj in scene['objects']:
+            driver = component(obj, 'RobotDriver')
+            if 'joint_sequence' in driver:
+                driver['joint_sequence'] = joint_names(driver)
         ref = component(robots[0], 'RobotModelRef')
         if not ref.get('urdf'):
             raise ValueError('Scene RobotModelRef must define urdf')
@@ -304,7 +325,7 @@ class SceneResourceCoordinator:
             raise ValueError('Scene robot base_link must be the URDF root')
         if backend not in record['backend_resources']:
             raise ValueError(f'No resources for execution backend {backend}')
-        names = tuple(component(robots[0], 'RobotDriver')['joint_sequence'])
+        names = tuple(joint_names(component(robots[0], 'RobotDriver')))
         from planning.constraints.motion_limits import read_urdf_motion_limits
         timing = scene.setdefault('move_defaults', {}).setdefault('planning', {}).setdefault('time_parameterization', {})
         timing.update(read_urdf_motion_limits(urdf, names))

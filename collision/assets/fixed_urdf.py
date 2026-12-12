@@ -1,4 +1,4 @@
-"""Bake object-local scale into the geometry of a static, fixed-joint URDF."""
+"""Bake scene scale into URDF geometry shared by collision and simulation."""
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -53,14 +53,24 @@ def _scale_geometry(element, stretch):
 
 
 def scaled_fixed_urdf(source, scale, cache):
+    return _scaled_urdf(source, scale, cache, articulated=False)
+
+
+def _scaled_urdf(source, scale, cache, *, articulated):
     source = Path(source).resolve()
     root = ET.parse(source).getroot()
     links = {link.attrib['name']: link for link in root.findall('link')}
     children = {}
     child_links = set()
     for joint in root.findall('joint'):
-        if joint.get('type') != 'fixed':
+        if not articulated and joint.get('type') != 'fixed':
             raise ValueError(f'Scaled articulated URDF is unsupported: {source.name}, joint {joint.get("name")}')
+        if joint.get('type') == 'prismatic':
+            limit = joint.find('limit')
+            if limit is not None:
+                for key in ('lower', 'upper'):
+                    if key in limit.attrib:
+                        limit.set(key, str(float(limit.attrib[key]) * scale[0]))
         parent, child = (joint.find(key).attrib['link'] for key in ('parent', 'child'))
         if parent not in links or child not in links or child in child_links:
             raise ValueError(f'Invalid fixed URDF joint tree: {source}')
@@ -124,11 +134,13 @@ def physics_object(obj, asset_root):
         raise ValueError('Transform scale requires three finite positive values')
     if np.array_equal(scale, [1, 1, 1]):
         return obj
-    if (any(key in props for key in ('RobotModelRef', 'RobotAttachment', 'ArticulatedModel', 'GripperModel'))
-            or props.get('RigidBody', {}).get('dynamic') or props.get('RobotDriver', {}).get('joint_sequence')):
+    robot = any(key in props for key in ('RobotModelRef', 'RobotAttachment', 'GripperModel'))
+    articulated = bool(props.get('ArticulatedModel'))
+    dynamic = props.get('RigidBody', {}).get('dynamic') or props.get('RobotDriver', {}).get('joint_sequence')
+    if robot or (articulated and not np.allclose(scale, scale[0])) or (dynamic and not articulated):
         raise ValueError(f'Scaled articulated or dynamic URDF is unsupported: {obj.get("object_name_in_scene")}')
     from collision.assets.mesh import CACHE_ROOT
-    path = scaled_fixed_urdf(Path(asset_root) / asset, scale, CACHE_ROOT / 'fixed_urdf')
+    path = _scaled_urdf(Path(asset_root) / asset, scale, CACHE_ROOT / 'fixed_urdf', articulated=articulated)
     result = deepcopy(obj)
     for entry in result['components']:
         if entry['component_type'] == 'AssetRef':

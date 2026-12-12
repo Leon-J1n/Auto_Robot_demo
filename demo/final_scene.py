@@ -1,6 +1,8 @@
 """Capture final measured poses in the original editable scene schema."""
 from copy import deepcopy
 
+from execution.resources.joints import joint_names
+
 import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -34,7 +36,7 @@ def final_scene(source, backend, state):
         if not driver:
             continue
         values = {}
-        for joint in driver.get('joint_sequence', []):
+        for joint in joint_names(driver):
             candidates = (joint,) if obj['object_id_in_scene'] == backend.resources.robot_object['object_id_in_scene'] or component(obj, 'RobotAttachment') else (f'{name}__{joint}',)
             for candidate in candidates:
                 ident = mujoco.mj_name2id(backend.model, mujoco.mjtObj.mjOBJ_JOINT, candidate)

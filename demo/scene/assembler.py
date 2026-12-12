@@ -14,6 +14,8 @@ from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 
+from execution.resources.joints import joint_names
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -219,6 +221,10 @@ class SceneAssembler:
             raise SceneAssemblyError(f"Local OLS asset directory is missing: {directory}")
         name = _metadata_name(metadata)
         manifest_path = directory / f"{name}_files.json"
+        if not manifest_path.is_file():
+            manifests = list(directory.glob("*_files.json"))
+            if len(manifests) == 1:
+                manifest_path = manifests[0]
         manifest = None
         if manifest_path.is_file():
             try:
@@ -356,10 +362,10 @@ class SceneAssembler:
         semantic = _component(obj, "Semantic")
         category = str(semantic.get("category", "")).lower()
         is_dynamic = str(obj.get("object_id_in_scene")) in dynamic_ids
-        # Articulated URDFs are driven through their joint adapter; they are
-        # not floating rigid bodies and must never receive a free joint.
         if asset_path.lower().endswith(".urdf"):
-            is_dynamic = False
+            # The cap moves relative to the bottle, and the bottle itself can be lifted.
+            is_dynamic = (semantic.get("semantic_name", "").casefold() == "bottle"
+                          and _component(obj, "PhysicalProperties").get("is_static") is False)
         is_dynamic = is_dynamic and not self._is_static_name(name)
         if not is_dynamic and category in {"object", "graspable"}:
             is_dynamic = not self._is_static_name(name)
@@ -431,7 +437,7 @@ class SceneAssembler:
         robots = [obj for obj in objects if _component_entry(obj, "RobotModelRef") is not None
                   or (_component_entry(obj, "RobotAttachment") is None
                       and _component(obj, "RobotDriver").get("role") != "passive"
-                      and bool(_component(obj, "RobotDriver").get("joint_sequence")))]
+                      and bool(joint_names(_component(obj, "RobotDriver"))))]
         if len(robots) != 1:
             raise SceneAssemblyError(f"Expected one arm object, found {len(robots)}")
         robot = robots[0]
@@ -442,6 +448,12 @@ class SceneAssembler:
             if ref is None or ref[0] != "robot":
                 raise SceneAssemblyError("Robot arm must reference an OLS robot asset")
             robot_meta = self._metadata(*ref)
+        driver = _component(robot, "RobotDriver")
+        if isinstance(driver.get("joint_sequence"), dict) or "scene_config" in result:
+            model_driver = robot_meta.get("robot_driver", {}).get("properties", {})
+            model_order = model_driver.get("joint_sequence", {}).get("arms", {}).get("arm1")
+            if not model_order or joint_names(model_driver) != model_order or joint_names(driver) != model_order:
+                raise SceneAssemblyError("Scene arm1 joint order disagrees with OLS robot model")
         robot_path = self._asset_path("robot", _ols_ref(robot)[1], robot_meta)
         gripper = attachments[0] if attachments else None
         assembly_profile = self._apply_assembly_profile(robot, gripper, attachments, robot_meta)
@@ -467,7 +479,7 @@ class SceneAssembler:
         robot_driver = _component(robot, "RobotDriver")
         initial = robot_driver.get("initial_joint_positions_rad")
         if "home" not in settings and isinstance(initial, dict):
-            sequence = robot_driver.get("joint_sequence", [])
+            sequence = joint_names(robot_driver)
             settings["home"] = {"request": {"target": {"type": "joint",
                 "joint_positions": [initial[name] for name in sequence]}}}
         result.setdefault("_assembly", {})["source"] = "ols"

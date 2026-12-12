@@ -8,6 +8,7 @@ from scipy.spatial.transform import Rotation
 
 from ...resources import component, pose_matrix
 from collision.assets.fixed_urdf import physics_object
+from libraries.kinematic_chain.limits import simulation_joint_range
 
 def exclude_arm_neighbours(root, resources):
     # MuJoCo does not automatically filter a moving link against its welded
@@ -154,7 +155,8 @@ def urdf_mjcf(path, output_dir, prefix, tree=None):
             continue
         jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
         if jid >= 0 and model.jnt_limited[jid]:
-            joint.set('range', numbers(model.jnt_range[jid]))
+            joint.set('range', numbers(simulation_joint_range(root.get('name', ''), name,
+                                                              *model.jnt_range[jid])))
     # MuJoCo imports OBJ UVs through URDF, but does not load the associated MTL.
     # Match the final mesh filename so identically named source OBJs stay distinct.
     textures = {Path(mesh.get('filename')).resolve(): texture
@@ -212,7 +214,7 @@ def compile_scene(resources, output_dir):
         if dynamic:
             ET.SubElement(wrapper, 'freejoint', name=name + '_free')
         if asset_path and asset_path.suffix.lower() == '.urdf':
-            if dynamic and not robot:
+            if dynamic and not robot and not component(obj, 'ArticulatedModel'):
                 raise ValueError('Dynamic environment URDF requires an articulated-object adapter')
             imported = urdf_mjcf(asset_path, output_dir, name, resources.robot_xml if robot else None)
             # URDF imports keep both visual meshes (group 1) and simplified

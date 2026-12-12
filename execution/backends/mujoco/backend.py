@@ -5,6 +5,8 @@ from pathlib import Path
 import time
 
 import mujoco
+from execution.resources.joints import joint_names
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -51,7 +53,7 @@ class MuJoCoExecutionBackend:
         restored_joint_ids = set()
         for obj in source.get('objects', []):
             driver = component(obj, 'RobotDriver')
-            sequence = driver.get('joint_sequence') or []
+            sequence = joint_names(driver)
             if not sequence:
                 continue
             mapped = {}
@@ -243,6 +245,12 @@ class MuJoCoExecutionBackend:
         self.data.qfrc_applied[self.dof_indices] = (
             self.data.qfrc_bias[self.dof_indices] + self.payload_gravity_torque())
 
+    def step_physics(self):
+        recorder = getattr(self, 'step_recorder', None)
+        if recorder is not None:
+            recorder(self)
+        mujoco.mj_step(self.model, self.data)
+
     def advance_gripper(self, duration):
         """Hold the arm using its actuators while the gripper and objects evolve."""
         goal = getattr(self, 'gripper_arm_hold_target', None)
@@ -257,7 +265,7 @@ class MuJoCoExecutionBackend:
                 self.apply_arm_compensation()
                 if self.gripper_controller is not None:
                     self.gripper_controller.update_hold_force()
-                mujoco.mj_step(self.model, self.data)
+                self.step_physics()
                 mujoco.mj_forward(self.model, self.data)
             self.physics_steps += 1
             if self.data.time >= next_frame:
@@ -416,7 +424,7 @@ class MuJoCoExecutionBackend:
                 self.apply_arm_compensation()
                 if self.gripper_controller is not None:
                     self.gripper_controller.update_hold_force()
-                mujoco.mj_step(self.model, self.data)
+                self.step_physics()
                 mujoco.mj_forward(self.model, self.data)
             self.physics_steps += 1
             if stroke and 'arc_angle' in stroke:
@@ -479,6 +487,8 @@ class MuJoCoExecutionBackend:
                             progress = stroke_angle / stroke['arc_angle']
                         completion.update(stroke_progress=progress, timeout_reason=reason)
                         grip = self.gripper_controller.get_state() if self.gripper_controller else {}
+                        completion['stroke_grip_holding'] = bool(grip.get('holding'))
+                        completion['stroke_contact_lost'] = bool(grip.get('contact_lost'))
                         if progress > .90 and grip.get('holding') and not grip.get('contact_lost'):
                             completion['reason'] = 'stroke_timeout_completed'
                             self.data.ctrl[self.actuator_ids] = self.get_joint_positions()

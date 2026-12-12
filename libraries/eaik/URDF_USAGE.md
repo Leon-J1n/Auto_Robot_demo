@@ -146,3 +146,5 @@ kin = load_urdf(path, base_link="base_link", tip_link="tool0",
 视觉/碰撞网格采用延迟加载，运动学计算无需读取网格。这个入口不装配仿真、碰撞检查或实际运动执行器。Xacro 需要先展开为 URDF，本入口目前不自动展开。
 
 独立 URDF 和默认 MJCF 场景服务的 FK/Jacobian 均复用独立的 `ChainRobotModel`。MJCF 只在初始化提取几何时需要 MuJoCo；当前场景、碰撞和执行仍使用 MuJoCo。默认 IK 顺序为 EAIK → Jacobian，IKFast 暂不参与 `auto`。
+
+Piper 的六个机械臂关节在 IK、运动规划和 MuJoCo 仿真执行中统一使用 [-π, π] 弧度。仿真导入时按机器人名称和关节名称应用该范围。

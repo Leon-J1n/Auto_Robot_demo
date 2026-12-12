@@ -94,6 +94,11 @@ class BindingGripperController:
                         if ancestor == self.base_id:
                             # Internal finger contacts are not object contact force.
                             continue
+                        # Contacts on a fixed child belong to its floating rigid assembly.
+                        welded = int(self.model.body_weldid[body])
+                        if welded and self.model.body_jntnum[welded] == 1:
+                            if self.model.jnt_type[self.model.body_jntadr[welded]] == mujoco.mjtJoint.mjJNT_FREE:
+                                body = welded
                         body_forces = forces.setdefault(body, {'left': 0., 'right': 0.})
                         wrench = np.zeros(6)
                         mujoco.mj_contactForce(self.model, self.data, i, wrench)
