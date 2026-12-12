@@ -5,7 +5,7 @@ from typing import Any, Mapping
 import numpy as np
 from scipy.spatial.transform import Rotation
 from ..common.errors import PlanningError
-from execution.config import cartesian_tolerances, motion_settings
+from execution.config import cartesian_tolerances, ik_joint_step_limit, motion_settings
 from ..constraints.collision_sampling import collision_sampling_settings, rrt_resolution, spline_collision_samples
 
 
@@ -67,7 +67,7 @@ def cartesian_linear_geometry(points, move_request, kinematics):
     references = [np.asarray(points[0], dtype=float)]
     seed = references[0]
     method = move_request.get('strategy_params', {}).get('ik_method', 'auto')
-    max_step = min(float(move_request.get('strategy_params', {}).get('max_joint_step', 0.35)), 0.35)
+    max_step = ik_joint_step_limit(move_request)
     timeout = min(float(move_request.get('planning', {}).get('planning_time', 1.0)), 1.0)
     for alpha in progress[1:-1]:
         rotation = Rotation.from_rotvec(rotation_delta * alpha) * start_rotation

@@ -61,6 +61,23 @@ class CarryingSafetyTests(unittest.TestCase):
             released, _ = freeze_policy(checker, [.4], .003)
             self.assertEqual(pair_limit(released, g('tool'), g('payload')), .003)
 
+    def test_put_target_includes_its_links_but_excludes_separate_scene_objects(self):
+        with scene() as (runtime, checker, g):
+            runtime.gripper_controller.held_name = 'payload'
+            runtime.resources.scene['objects'] = [
+                dict(object_id_in_scene=13, object_name_in_scene='RobotPedestal')]
+            def limits():
+                with put_payload_contacts(checker, 13):
+                    policy, _ = freeze_policy(checker, [.4], .003)
+                return [pair_limit(policy, g('payload'), g(name))
+                        for name in ('pedestal', 'pedestal_child', 'target')]
+
+            self.assertEqual(limits(), [-.003, -.003, .003])
+            runtime.resources.scene['objects'].append(
+                dict(object_id_in_scene=7, object_name_in_scene='pedestal_child'))
+            runtime.object_ids['pedestal_child'] = runtime.model.body('pedestal_child').id
+            self.assertEqual(limits(), [-.003, .003, .003])
+
     def test_signed_margin_survives_curobo_export(self):
         with scene() as (runtime, checker, g), tempfile.TemporaryDirectory() as directory:
             runtime.gripper_controller.held_name = 'payload'
@@ -82,6 +99,9 @@ class CarryingSafetyTests(unittest.TestCase):
                 tool = runtime.gripper_controller.base_id
                 center = runtime.data.xpos[tool] + runtime.data.xmat[tool].reshape(3, 3) @ relative[:3, 3]
                 target = runtime.object_ids['target']
+                runtime.resources.scene['objects'] = [
+                    dict(object_id_in_scene=13, object_name_in_scene='target'),
+                    dict(object_id_in_scene=12, object_name_in_scene='RobotPedestal')]
                 model.body_pos[target] = center + [0, 0, -.119]
                 model.geom_size[g('target')] = [.01, .01, .1]
                 checker.carrying_safety_distance = .003
@@ -95,10 +115,17 @@ class CarryingSafetyTests(unittest.TestCase):
                         return [c for c in result.contacts if {c['geom1'], c['geom2']} == {'payload', 'target'}]
                     self.assertTrue(payload_contacts(.003))  # Overlap is not allowed by the new default.
                     self.assertTrue(payload_contacts(0.))  # Execution still rejects penetration.
-                    with put_payload_contacts(checker):
+                    with put_payload_contacts(checker, 13):
                         self.assertFalse(payload_contacts(.003))
                         self.assertFalse(payload_contacts(0.))
-                        model.body_pos[target, 2] += .003
+                        with put_payload_contacts(checker, 12):
+                            self.assertTrue(payload_contacts(.003))
+                            self.assertTrue(payload_contacts(0.))
+                        self.assertFalse(payload_contacts(.003))
+                        model.body_pos[target, 2] += .002
+                        checker.scene_revision = getattr(checker, 'scene_revision', 0) + 1
+                        self.assertFalse(payload_contacts(.003))  # Exactly 3 mm is permitted.
+                        model.body_pos[target, 2] += .001
                         checker.scene_revision = getattr(checker, 'scene_revision', 0) + 1
                         self.assertTrue(payload_contacts(.003))
                         model.body_pos[target, 2] -= .003

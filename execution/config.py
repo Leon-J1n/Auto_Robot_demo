@@ -13,7 +13,7 @@ _KEYS = {'motion': {'velocity_scale', 'acceleration_scale'},
          'planning': {'ik_validation', 'collision_validation', 'collision_free', 'linear_sampling'},
          'gripper': {'open_speed', 'close_speed', 'grasp_force', 'hold_force', 'maximum_force'}}
 _PLANNING_KEYS = {
-    'ik_validation': {'position_tolerance_m', 'orientation_tolerance_rad'},
+    'ik_validation': {'position_tolerance_m', 'orientation_tolerance_rad', 'max_joint_step_rad'},
     'collision_validation': {'resolution_rad'},
     'collision_free': {'rrt_resolution_rad'},
     'linear_sampling': {'cartesian_step_m', 'joint_step_rad'},
@@ -60,6 +60,11 @@ def load_global_config():
 
 def joint_goal_tolerance():
     return load_global_config()['execution']['joint_tolerance_rad']
+
+
+def ik_joint_step_limit(request):
+    limit = load_global_config()['planning']['ik_validation']['max_joint_step_rad']
+    return min(float(request.get('strategy_params', {}).get('max_joint_step', limit)), limit)
 
 
 def cartesian_tolerances(position_m=None, orientation_rad=None):

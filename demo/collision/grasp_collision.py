@@ -76,7 +76,7 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
             np.asarray(b.qpos_indices).tobytes(),
             tuple(sorted(getattr(b, 'object_ids', {}).items())),
             self.allow_gripper_environment_contact, frozenset(self.support_geoms),
-            getattr(self, 'carrying_safety_distance', 0.), getattr(self, 'put_payload_contacts', False),
+            getattr(self, 'carrying_safety_distance', 0.), getattr(self, 'put_target_bodies', frozenset()),
             frozenset(getattr(self, '_lift_clearance_pairs', {}).items()),
             getattr(self, '_lift_ignored_payload_geoms', frozenset()),
             getattr(self, '_lift_ignored_payload_names', frozenset()),
@@ -447,7 +447,8 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
                 support = int(m.geom_bodyid[tool]) in payload_bodies and other in self.support_geoms
                 limit = payload_pair_limit(safety_distance, getattr(self, 'carrying_safety_distance', 0.),
                                            int(m.geom_bodyid[tool]), body, payload_bodies,
-                                           self.robot_bodies, support=support, put=getattr(self, 'put_payload_contacts', False))
+                                           self.robot_bodies, support=support,
+                                           put_target_bodies=getattr(self, 'put_target_bodies', ()))
                 distance = float(mujoco.mj_geomDistance(
                     m, d, tool, other, max(.005, float(limit) + .001), None))
                 if distance <= max(0., limit):
@@ -536,7 +537,7 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
                getattr(self, '_physical_closure_target', None),
                self.allow_gripper_environment_contact,
                getattr(self, 'carrying_safety_distance', 0.),
-               getattr(self, 'put_payload_contacts', False),
+               getattr(self, 'put_target_bodies', frozenset()),
                getattr(self, '_arm_environment_geom_pairs', frozenset()),
                frozenset(getattr(self, '_lift_clearance_pairs', {}).items()),
                getattr(self, '_lift_ignored_payload_geoms', frozenset()),
@@ -725,14 +726,16 @@ class GraspCollisionChecker(SimPlatformFCLCollisionChecker):
             if profile is not None:
                 profile['pair_filter_s'] += perf_counter() - started
                 started = perf_counter()
+            put_targets = getattr(self, 'put_target_bodies', ())
             for a, z, support in candidates:
                 ba, bz = int(m.geom_bodyid[a]), int(m.geom_bodyid[z])
                 limit = payload_pair_limit(safety_distance, getattr(self, 'carrying_safety_distance', 0.),
-                                           ba, bz, payload_bodies, self.robot_bodies, support=support, put=getattr(self, 'put_payload_contacts', False))
+                                           ba, bz, payload_bodies, self.robot_bodies, support=support,
+                                           put_target_bodies=put_targets)
                 distance = float(mujoco.mj_geomDistance(m, d, int(a), int(z), max(.005, limit + .001), None))
                 minimum = min(minimum, distance)
-                if (distance < limit - 1e-9 if getattr(self, 'put_payload_contacts', False) and limit == PUT_PAYLOAD_LIMIT_M
-                        else distance <= limit + 1e-9):
+                at_put_target = limit == PUT_PAYLOAD_LIMIT_M and (ba in put_targets or bz in put_targets)
+                if (distance < limit - 1e-9 if at_put_target else distance <= limit + 1e-9):
                     if prediction and ((ba in followers and bz in prediction.support_bodies)
                                        or (bz in followers and ba in prediction.support_bodies)):
                         # The resting object's other convex pieces may already

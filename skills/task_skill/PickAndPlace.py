@@ -1,5 +1,6 @@
 """Validate consecutive pickup, carried transfer, placement and release motions."""
 from collections import OrderedDict
+from contextlib import contextmanager
 from copy import copy, deepcopy
 from time import perf_counter
 
@@ -24,6 +25,17 @@ from .PickUp import PickUp
 from .PlaceOn import PlaceOn
 
 
+@contextmanager
+def _measure(record, stage):
+    started = perf_counter()
+    try:
+        yield
+    finally:
+        if record is not None:
+            times = record['timing_s']
+            times[stage] = times.get(stage, 0.) + perf_counter() - started
+
+
 class PickAndPlace:
     def __init__(self, command):
         params = command['parameters']
@@ -36,7 +48,7 @@ class PickAndPlace:
         self.preview_proxy = None
         self.geometry = OrderedDict()
 
-    def plan(self, executor, command, state):
+    def plan(self, executor, command, state, *, placement_search=None):
         """Select one connected pickup and placement before publishing any trajectory."""
         self.segments.clear()
         self.geometry.clear()
@@ -45,6 +57,7 @@ class PickAndPlace:
         resolver.set_command_context(step)
         pick = resolver.resolve(self.pickup.steps[0]['parameters']['target'], executor.resources, state)
         scene = _TransferScene(self, executor)
+        scene.placement_search = placement_search if placement_search is not None else []
         destination = None
         rejected_lifts = {}
         last_failure = None
@@ -151,15 +164,14 @@ class _TransferScene:
         self.checker._lift_clearance_pairs = {}
         self.checker.allowed_target_names = set()
         self.checker.allowed_target_geom_ids = None
-        self.checker.put_payload_contacts = False
+        self.checker.put_target_bodies = frozenset()
         self.checker.allow_gripper_environment_contact = False
         if getattr(source, 'planning_proxy', None) is not None:
             if task.preview_proxy is None:
-                self.checker.enable_planning_proxy(source.planning_proxy.options)
-                task.preview_proxy = self.checker.planning_proxy
+                task.preview_proxy = source.planning_proxy.for_preview(self.checker)
             else:
-                self.checker.planning_proxy = task.preview_proxy
                 task.preview_proxy.checker = self.checker
+            self.checker.planning_proxy = task.preview_proxy
             self.checker.clear_lift_clearance()
         self.engine = _MoveExecutor(robot_runtime=self.backend, kinematics=self.kin, collision_checker=self.checker)
         self.defaults = self.resources.scene['move_defaults']
@@ -214,7 +226,7 @@ class _TransferScene:
         mujoco.mj_forward(model, self.backend.data)
         self.checker.capture_support()
 
-    def motion(self, phase, goal, *, linear):
+    def motion(self, phase, goal, *, linear, record=None):
         self.phase = phase
         remaining = self.deadline - perf_counter()
         if remaining < .1:
@@ -231,11 +243,13 @@ class _TransferScene:
         try:
             context = self.backend.get_context(request)
             def validate(trajectory):
-                timed = prepare_continuous_trajectory(trajectory, request, collision_checker=self.checker,
-                                    timestep=self.backend.model.opt.timestep, kinematics=self.kin)
+                with _measure(record, 'trajectory_preparation_and_validation'):
+                    timed = prepare_continuous_trajectory(trajectory, request, collision_checker=self.checker,
+                                        timestep=self.backend.model.opt.timestep, kinematics=self.kin)
                 if phase == 'place.approach':
-                    CarryTilt(self.backend, context['current_joint_state']).check_approach(
-                        timed['time_parameterized_waypoints'])
+                    with _measure(record, 'carry_tilt'):
+                        CarryTilt(self.backend, context['current_joint_state']).check_approach(
+                            timed['time_parameterized_waypoints'])
                     timed['monitor_carry_contact'] = True
                 if phase == 'lift_up':
                     self.checker.validate_lift_path(timed, request)
@@ -255,8 +269,10 @@ class _TransferScene:
                 else:
                     self.hits.append(phase)
             if timed is None:
-                path = self.engine.strategies[path_type+'_move'].build_path_request(request, context)
-                traj = self.engine._plan_with_fallback(request, context, {}, path)
+                with _measure(record, 'path_request'):
+                    path = self.engine.strategies[path_type+'_move'].build_path_request(request, context)
+                with _measure(record, 'path_search'):
+                    traj = self.engine._plan_with_fallback(request, context, {}, path)
                 timed = validate(traj)
                 self.geometry[key] = np.array(traj['waypoints'], dtype=float)
             self.geometry.move_to_end(key)
@@ -265,7 +281,10 @@ class _TransferScene:
             self.segments[phase] = (request, timed)
             return timed['time_parameterized_waypoints'][-1]
         finally:
-            self.timings[phase] = self.timings.get(phase, 0.) + perf_counter() - started
+            elapsed = perf_counter() - started
+            self.timings[phase] = self.timings.get(phase, 0.) + elapsed
+            if record is not None:
+                record['approach_s'] = elapsed
 
     def pickup_candidates(self, goal, axis, grasp_q):
         """Visit all pregrasp distances and IK branches before allowing joint-space picks."""
@@ -323,6 +342,9 @@ class _TransferScene:
         attempts = []
         for candidate in candidates:
             goal = np.asarray(candidate['world_from_control'])
+            trace = dict(control_position=goal[:3, 3].tolist(), height_m=candidate.get('placement_height_offset_m'),
+                         attempts=[], timing_s={})
+            self.placement_search.append(trace)
             axis = goal[:3, :3] @ ApproachSkill._axis_vector(offset)
             # All approach distances for this release share the same put endpoint.
             self.backend.data.qpos[:] = saved
@@ -331,20 +353,24 @@ class _TransferScene:
             self.backend.contact_target = self.backend.contact_target_object_id = None
             self.phase = 'put.endpoint'
             if perf_counter() >= self.deadline:
+                trace['endpoint_rejection'] = 'deadline'
                 raise PlanningError('Placement lookahead timed out', code='PLANNING_TIMEOUT', details=attempts)
             try:
-                branches = self.kin.solve_all(
-                    dict(position=goal[:3, 3], rotation_matrix=goal[:3, :3]),
-                    seed=self.backend.get_joint_positions(), max_solutions=8).solutions
+                with _measure(trace, 'endpoint_ik'):
+                    branches = self.kin.solve_all(
+                        dict(position=goal[:3, 3], rotation_matrix=goal[:3, :3]),
+                        seed=self.backend.get_joint_positions(), max_solutions=8).solutions
             except IKError as exc:
+                trace['endpoint_rejection'] = str(exc)
                 attempts.append(dict(phase=self.phase, reason=str(exc)))
                 continue
-            with put_payload_contacts(self.checker):
+            with _measure(trace, 'endpoint_collision'), put_payload_contacts(self.checker, destination['target_id']):
                 for branch in branches:
                     hit = self.checker.check(branch, safety_distance=self.margin)
                     if not hit.in_collision:
                         break
                 else:
+                    trace['endpoint_rejection'] = 'collision' if len(branches) else 'no_ik_solution'
                     attempts.append(dict(phase=self.phase, height_m=candidate.get('placement_height_offset_m'),
                                          contacts=hit.contacts if len(branches) else []))
                     continue
@@ -354,11 +380,16 @@ class _TransferScene:
                 self.controller.held_name = name
                 self.backend.contact_target = self.backend.contact_target_object_id = None
                 try:
+                    record = dict(distance_m=float(distance), timing_s={})
+                    trace['attempts'].append(record)
                     pre = ApproachSkill.candidate_pose(goal, axis, distance)
-                    self.advance(self.motion('place.approach', pre, linear=False))
-                    self.put_and_retreat(candidate, destination)
+                    self.advance(self.motion('place.approach', pre, linear=False, record=record))
+                    with _measure(record, 'put_and_retreat'):
+                        self.put_and_retreat(candidate, destination)
+                    record['accepted'] = True
                     return candidate, float(distance)
                 except (IKError, PlanningError) as exc:
+                    record.update(accepted=False, failed_phase=self.phase, reason=str(exc))
                     attempts.append(dict(phase=self.phase, distance_m=float(distance), reason=str(exc),
                                          details=getattr(exc, 'details', None)))
                     if perf_counter() >= self.deadline:
@@ -366,7 +397,7 @@ class _TransferScene:
         raise PlanningError('No connected approach, put and retreat', details=attempts)
 
     def put_and_retreat(self, candidate, destination):
-        with put_payload_contacts(self.checker):
+        with put_payload_contacts(self.checker, destination['target_id']):
             self.contact('put', np.asarray(candidate['world_from_control']))
         self.release_and_retreat(candidate, destination)
 

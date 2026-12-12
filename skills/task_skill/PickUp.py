@@ -7,7 +7,7 @@ from kinematics import IKError
 class PickUp:
     def __init__(self, command):
         pick = dict(command['parameters'])
-        self.distance = pick.pop('distance')
+        self.distance = pick.pop('distance', 0.05)
         if isinstance(self.distance, bool) or not np.isfinite(self.distance) or self.distance <= 0:
             raise ValueError('PickUp requires a positive lift distance in metres')
         self.steps = [

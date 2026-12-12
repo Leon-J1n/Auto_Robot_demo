@@ -40,7 +40,7 @@ class CarryTilt:
     def approach_limit(self, goal):
         # Permit a requested change of attitude, but avoid gratuitous overturning.
         final = np.rad2deg(np.arccos(np.clip(self.reference @ self.axis(goal), -1., 1.)))
-        return max(60., final + 15.)
+        return max(75., final + 15.)
 
     def check_approach(self, path):
         from planning.common.errors import PlanningError

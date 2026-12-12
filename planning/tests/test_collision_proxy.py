@@ -643,6 +643,43 @@ class ProxyQueryTests(unittest.TestCase):
             self.assertEqual(self.proxy.snapshot['geometries'], fresh['geometries'])
         self.assertEqual(self.proxy.snapshot['geometries'], before['geometries'])
 
+    def test_preview_reuses_fits_with_current_policy_and_transforms(self):
+        self.proxy.check(np.zeros(6), safety_distance=.003)
+        original = deepcopy(self.proxy.snapshot)
+        preview = self.proxy.for_preview(self.checker)
+        self.runtime.model.body_pos[-1, 1] += .1
+        self.allow = True
+        self.checker.allow_gripper_environment_contact = True
+        with patch('collision.proxy.simplify_snapshot', side_effect=AssertionError('shapes rebuilt')):
+            actual = preview.prepare(dict(safety_distance=.003))
+        fresh = simplify_snapshot(self.raw(margin=.003))
+        self.assertEqual(actual['geometries'], fresh['geometries'])
+        self.assertEqual(actual['policy']['allowed_pairs'], fresh['policy']['allowed_pairs'])
+        self.assertEqual(self.proxy.snapshot, original)
+        self.runtime.model.geom_size[1, 0] += .02
+        changed = preview.prepare(dict(safety_distance=.003))
+        self.assertEqual(changed['geometries'], simplify_snapshot(self.raw(margin=.003))['geometries'])
+
+    def test_policy_split_refits_affected_group_and_relaxation_keeps_the_fit(self):
+        geoms = [geometry(0, 1, robot=True), geometry(1, 1, robot=True, center=(.1, 0, 0)), geometry(2, 2)]
+        merged = snapshot(geoms, allowed=[[0, 1]])
+        split = snapshot(geoms, allowed=[[0, 1], [0, 2]], overrides=[[1, 2, .007]])
+        split['policy']['arm_environment_pairs'] = [[1, 2]]
+        with patch('libraries.curobo.runtime_policy.export_runtime', side_effect=[merged, split, merged]):
+            self.proxy.prepare(dict(safety_distance=.003))
+            self.runtime.contact_target = 'obstacle'
+            with patch('collision.proxy.fit_environment_boxes', side_effect=AssertionError('unchanged box refitted')):
+                actual = self.proxy.prepare(dict(safety_distance=.003))
+            oracle = simplify_snapshot(split)
+            self.assertEqual(actual['geometries'], oracle['geometries'])
+            for field in ('allowed_pairs', 'distance_overrides', 'arm_environment_pairs'):
+                self.assertEqual(actual['policy'][field], oracle['policy'][field])
+            self.runtime.contact_target = 'new_target'
+            with patch('collision.proxy.simplify_snapshot', side_effect=AssertionError('compatible layout rebuilt')):
+                restored = self.proxy.prepare(dict(safety_distance=.003))
+            self.assertEqual(restored['geometries'], actual['geometries'])
+            self.assertEqual(restored['policy']['allowed_pairs'], [[0, 1]])
+
     def test_contact_target_change_keeps_local_geometry_and_updates_world_pose(self):
         self.proxy.check(np.zeros(6), safety_distance=.003)
         self.allow = True

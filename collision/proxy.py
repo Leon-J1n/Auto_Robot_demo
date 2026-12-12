@@ -70,7 +70,7 @@ def _geometry_signature(checker):
         digest.update(values.tobytes())
     for value in (getattr(checker, 'geoms', ()), checker.robot_bodies, getattr(checker, 'body_names', ()),
                   getattr(checker, '_arm_link_names', None), getattr(checker, 'tool_geoms', ()),
-                  getattr(runtime.gripper_controller, 'held_name', None),
+                  getattr(checker, 'geom_names', ()),
                   getattr(runtime, 'object_ids', {}),
                   getattr(getattr(getattr(runtime, 'resources', None), 'robot_xml', None), 'attrib', {})):
         digest.update(repr(value).encode())
@@ -321,7 +321,75 @@ def _convex_self_model(pairs, source, proxies, cache, payload_bodies):
     return dict(pairs=pairs, shapes=shapes)
 
 
-def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=None, geometry_template=None) -> dict:
+def _source_groups(geoms, arm_bodies, limits):
+    groups = {}
+    for i, g in enumerate(geoms):
+        # Keep convex arm parts separate: a shared box around several pieces
+        # fills joints/cavities and creates excessive covering spheres.
+        individual = g['body'] in arm_bodies or g['kind'] in ('cylinder', 'capsule', 'sphere', 'mesh')
+        primitive = g['id'] if g['robot'] and individual else None
+        key = (g['body'], g['robot'], limits[i].tobytes(), primitive)
+        groups.setdefault(key, []).append(i)
+    return groups
+
+
+def _project_snapshot(raw, output, report, limits, lift_bounds=None):
+    """Map the current source collision rules to the fitted shapes, in proxy ID order."""
+    policy = dict(raw['policy'], source_fingerprint=raw['policy']['fingerprint'])
+    source_index = {g['id']: i for i, g in enumerate(raw['geometries'])}
+    representative = np.array([source_index[g['source_geoms'][0]] for g in output])
+    robot = np.array([g['robot'] for g in output], dtype=bool)
+    a, b = np.triu_indices(len(output), 1)
+    active = robot[a] | robot[b]
+    a, b = a[active], b[active]
+    values = limits[representative[a], representative[b]]
+    if lift_bounds:
+        base = {tuple(sorted((i, j))): value for i, j, value in raw['policy'].get('base_distance_overrides', [])}
+        for n, (i, j) in enumerate(zip(a, b)):
+            bound = lift_bounds.get(_pair_key(output[i], output[j]))
+            if bound is not None and np.isfinite(values[n]):
+                pair = tuple(sorted((output[i]['source_geoms'][0], output[j]['source_geoms'][0])))
+                values[n] = min(base.get(pair, policy['safety_distance']), bound)
+    allowed = ~np.isfinite(values)
+    override = ~allowed & (values != policy['safety_distance'])
+    policy['allowed_pairs'] = np.column_stack((a[allowed], b[allowed])).tolist()
+    policy['distance_overrides'] = [list(row) for row in zip(a[override].tolist(), b[override].tolist(),
+                                                             values[override].tolist())]
+
+    # A proxy pair is an arm/environment pair only if every underlying pair is.
+    geom_to_proxy = {g: i for i, shape in enumerate(output) for g in shape['source_geoms']}
+    counts = {}
+    for x, y in set(tuple(sorted(pair)) for pair in raw['policy'].get('arm_environment_pairs', ())):
+        i, j = geom_to_proxy.get(x), geom_to_proxy.get(y)
+        if i is None or j is None or i == j or not (robot[i] or robot[j]):
+            continue
+        pair = (min(i, j), max(i, j))
+        counts[pair] = counts.get(pair, 0) + 1
+    policy['arm_environment_pairs'] = [[i, j] for (i, j), count in sorted(counts.items())
+                                       if count == len(output[i]['source_geoms']) * len(output[j]['source_geoms'])]
+    policy['fingerprint'] = _digest([policy, output, report])
+    return {**raw, 'geometries': output, 'policy': policy, 'planning_proxy': report}
+
+
+def _validate_source_geometry(raw):
+    geoms = raw['geometries']
+    if not any(g['robot'] for g in geoms):
+        raise ValueError('Planning proxy requires robot geometry')
+    bodies = {g['body'] for g in geoms}
+    transforms = np.asarray([g['matrix'] for g in geoms] + [raw['body_world'][str(b)] for b in bodies], dtype=float)
+    if (transforms.shape[1:] != (4, 4) or not np.isfinite(transforms).all()
+            or not np.allclose(transforms[:, 3], [0, 0, 0, 1], atol=1.e-8)):
+        raise ValueError('Planning proxy requires finite rigid transforms')
+    rotations = transforms[:, :3, :3]
+    if not np.allclose(rotations.transpose(0, 2, 1) @ rotations, np.eye(3), atol=1.e-7):
+        raise ValueError('Planning proxy requires finite rigid transforms')
+    sizes = np.asarray([g['size'] for g in geoms], dtype=float)
+    if sizes.shape != (len(geoms), 3) or not np.isfinite(sizes).all() or np.any(sizes < 0):
+        raise ValueError('Invalid source proxy dimensions')
+
+
+def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=None, geometry_template=None,
+                      model_geometry_key=None) -> dict:
     if options and set(options) - set(DEFAULTS):
         raise ValueError(f'Unknown planning proxy options: {sorted(set(options)-set(DEFAULTS))}')
     options = {**deepcopy(DEFAULTS), **deepcopy(options or {})}
@@ -333,17 +401,7 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
     if isinstance(options['batch_size'], bool) or not isinstance(options['batch_size'],int) or not 1 <= options['batch_size'] <= 256:
         raise ValueError('Proxy batch_size must be an integer in [1, 256]')
     geoms = raw['geometries']
-    if not any(g['robot'] for g in geoms):
-        raise ValueError('Planning proxy requires robot geometry')
-    for g in geoms:
-        for transform in (g['matrix'], raw['body_world'][str(g['body'])]):
-            transform = np.asarray(transform, dtype=float)
-            if (transform.shape != (4,4) or not np.isfinite(transform).all()
-                    or not np.allclose(transform[3],[0,0,0,1],atol=1.e-8)
-                    or not np.allclose(transform[:3,:3].T @ transform[:3,:3],np.eye(3),atol=1.e-7)):
-                raise ValueError('Planning proxy requires finite rigid transforms')
-        if len(g['size']) != 3 or not np.isfinite(g['size']).all() or np.any(np.asarray(g['size']) < 0):
-            raise ValueError('Invalid source proxy dimensions')
+    _validate_source_geometry(raw)
     point_cache = {} if point_cache is None else point_cache
     arm_model = raw.get('arm_model')
     profile = _arm_profile(arm_model)
@@ -355,14 +413,7 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
     arm_bodies = set(raw.get('arm_bodies', ())) - payload_bodies
     templates = json.loads((Path(__file__).with_name('proxies') / 'robotiq_2f85.json').read_text())['templates']
     limits = _limits(raw['policy'], geoms)
-    groups = {}
-    for i, g in enumerate(geoms):
-        # Keep convex arm parts separate: a shared box around several pieces
-        # fills joints/cavities and creates excessive covering spheres.
-        individual = g['body'] in arm_bodies or g['kind'] in ('cylinder', 'capsule', 'sphere', 'mesh')
-        primitive = g['id'] if g['robot'] and individual else None
-        key = (g['body'], g['robot'], limits[i].tobytes(), primitive)
-        groups.setdefault(key, []).append(i)
+    groups = _source_groups(geoms, arm_bodies, limits)
     reused_geometry = False
     output = None
     if (geometry_template is not None
@@ -381,7 +432,6 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
             reused_geometry = True
             output = [dict(item) for item in candidate]
             for group in output:
-                group['source_index'] = by_id[group['source_geoms'][0]]
                 if not group['robot']:
                     group['matrix'] = (np.asarray(raw['body_world'][str(group['body'])]) @
                                        np.asarray(group['local_matrix'])).tolist()
@@ -392,25 +442,28 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
             body_world = np.asarray(raw['body_world'][str(first['body'])], dtype=float)
             # Cache body-local covers independently of policy and payload membership.
             # A policy split changes member IDs and therefore cannot reuse a merged cover.
-            shapes = []
-            for i in members:
-                geom = geoms[i]
-                local = np.asarray(geom['matrix'])
-                if not robot:
-                    local = np.linalg.inv(body_world) @ local
-                shape = {k: v for k, v in geom.items() if k != 'matrix'}
-                shape['matrix'] = local.tolist()
-                if 'file_path' in geom:
-                    shape['mesh_sha256'] = sha256(Path(geom['file_path']).read_bytes()).hexdigest()
-                shapes.append(shape)
             is_arm = robot and first['body'] in arm_bodies
-            cover_key = ('body-cover', _digest([shapes, options, arm_model, legacy_arm_membership,
-                                                is_arm, first['body'] in payload_bodies]))
+            if model_geometry_key is not None:
+                cover_key = ('model-cover', model_geometry_key, robot, is_arm, first['body'] in payload_bodies,
+                             tuple(geoms[i]['id'] for i in members))
+            else:
+                shapes = []
+                for i in members:
+                    geom = geoms[i]
+                    local = np.asarray(geom['matrix'])
+                    if not robot:
+                        local = np.linalg.inv(body_world) @ local
+                    shape = {k: v for k, v in geom.items() if k != 'matrix'}
+                    shape['matrix'] = local.tolist()
+                    if 'file_path' in geom:
+                        shape['mesh_sha256'] = sha256(Path(geom['file_path']).read_bytes()).hexdigest()
+                    shapes.append(shape)
+                cover_key = ('body-cover', _digest([shapes, options, arm_model, legacy_arm_membership,
+                                                    is_arm, first['body'] in payload_bodies]))
             cached_cover = point_cache.get(cover_key)
             if cached_cover is not None:
                 for cached in cached_cover:
                     item = dict(cached)
-                    item['source_index'] = next(i for i in members if geoms[i]['id'] == item['source_geoms'][0])
                     item['id'] = len(output)
                     item['name'] = f"proxy_{len(output)}"
                     if not robot:
@@ -433,8 +486,7 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
                 selected = [members[j] for j in selection]
                 item = dict(id=len(output), body=first['body'], robot=robot,
                             name=f'proxy_{len(output)}', body_name=first['body_name'],
-                            source_geoms=[int(geoms[j]['id']) for j in selected],
-                            source_index=selected[0])
+                            source_geoms=[int(geoms[j]['id']) for j in selected])
                 if robot:
                     if first['body_name'].startswith('robotiq_2f85') and first['body_name'].endswith('_pad'):
                         spheres = [s for j in selected for s in
@@ -470,28 +522,6 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
             point_cache[cover_key] = [dict(item) for item in output[cover_start:]]
             if len(point_cache) > 2048:
                 point_cache.pop(next(iter(point_cache)))
-    policy = dict(raw['policy'])
-    policy.update(allowed_pairs=[], distance_overrides=[], arm_environment_pairs=[],
-                  source_fingerprint=policy['fingerprint'])
-    old_arm = {tuple(sorted(p)) for p in raw['policy'].get('arm_environment_pairs', [])}
-    base_overrides = {tuple(sorted((a,b))): value for a,b,value in raw['policy'].get('base_distance_overrides', [])}
-    for i, a in enumerate(output):
-        for b in output[i + 1:]:
-            if not (a['robot'] or b['robot']):
-                continue
-            limit = limits[a['source_index'], b['source_index']]
-            if np.isfinite(limit) and lift_bounds and _pair_key(a,b) in lift_bounds:
-                base = base_overrides.get(tuple(sorted((a['source_geoms'][0], b['source_geoms'][0]))), policy['safety_distance'])
-                limit = min(base, lift_bounds[_pair_key(a,b)])
-            pair = [a['id'], b['id']]
-            if not np.isfinite(limit):
-                policy['allowed_pairs'].append(pair)
-            elif limit != policy['safety_distance']:
-                policy['distance_overrides'].append([*pair, float(limit)])
-            if all(tuple(sorted((x, y))) in old_arm for x in a['source_geoms'] for y in b['source_geoms']):
-                policy['arm_environment_pairs'].append(pair)
-    for item in output:
-        item.pop('source_index')
     report = dict(schema_version=1, geometry_source='source_convex_geometry',
                   source_geometry_count=len(geoms), proxy_geometry_count=len(output),
                   environment_box_fit=FIT_VERSION,
@@ -501,8 +531,7 @@ def simplify_snapshot(raw: dict, options=None, *, point_cache=None, lift_bounds=
                   coverage='outer_envelope_except_retained_gripper_sphere_fit',
                   gripper_fit='retained_validated_cuRobo_voxel_templates',
                   maximum_box_cover_extra_m=float(np.sqrt(3) * cell / 2))
-    policy['fingerprint'] = _digest([policy, output, report])
-    result = {**raw, 'geometries': output, 'policy': policy, 'planning_proxy': report}
+    result = _project_snapshot(raw, output, report, limits, lift_bounds)
     if reused_geometry and 'convex_self' in geometry_template:
         result['convex_self'] = deepcopy(geometry_template['convex_self'])
     elif profile and profile.get('convex_self_pairs'):
@@ -527,12 +556,61 @@ class PlanningProxy:
         self._paths = OrderedDict()
         self._data = None
         self._point_cache = {}
+        self._layouts = OrderedDict()
         self.lift_bounds = {}
         self._scope_state = None
         self._structure_key = None
         self._compiled = OrderedDict()
         self._geometry_key = None
         self.stats = dict(builds=0, structure_hits=0, state_refreshes=0, configurations=0, path_queries=0, path_hits=0)
+
+    def for_preview(self, checker):
+        """Seed an isolated preview with read-only fitted shapes from the same model."""
+        preview = PlanningProxy(checker, self.options)
+        preview._layouts = self._layouts.copy()
+        preview._point_cache = self._point_cache.copy()
+        return preview
+
+    def _geometry_snapshot(self, raw, geometry_key, limits):
+        geoms = raw['geometries']
+        arm = set(raw.get('arm_bodies', ())) - set(raw.get('payload_bodies', ()))
+        groups = _source_groups(geoms, arm, limits)
+        # A policy change can split or merge a body. Require the same ordered
+        # partition, robot/world membership and attachment before reusing a fit.
+        partition = tuple((robot, tuple(geoms[i]['id'] for i in members))
+                          for (_, robot, _, _), members in groups.items())
+        layout_key = (geometry_key, tuple(raw.get('arm_bodies', ())), tuple(raw.get('payload_bodies', ())), partition)
+        layout = None
+        if (self._geometry_key == geometry_key and self.snapshot.get('arm_bodies') == raw.get('arm_bodies')
+                and self.snapshot.get('payload_bodies') == raw.get('payload_bodies')):
+            # Preserve the active fit when a relaxed policy would permit a coarser box.
+            # Refitting that box could fill a previously traversable gap.
+            group_for = {ident: group for group, (_, ids) in enumerate(partition) for ident in ids}
+            if all(all(group_for[g] == group_for[shape['source_geoms'][0]] for g in shape['source_geoms'])
+                   for shape in self.snapshot['geometries']):
+                layout = self.snapshot
+        if layout is None and layout_key in self._layouts:
+            layout = self._layouts[layout_key]
+            self._layouts.move_to_end(layout_key)
+        if layout is None:
+            snapshot = simplify_snapshot(raw, self.options, point_cache=self._point_cache,
+                                         model_geometry_key=geometry_key)
+            self._layouts[layout_key] = {k: snapshot[k] for k in ('geometries', 'planning_proxy', 'convex_self')
+                                         if k in snapshot}
+            if len(self._layouts) > 4:
+                self._layouts.popitem(last=False)
+            return snapshot
+        _validate_source_geometry(raw)
+        shapes = []
+        for group in layout['geometries']:
+            if not group['robot']:
+                world_pose = np.asarray(raw['body_world'][str(group['body'])]) @ group['local_matrix']
+                group = dict(group, matrix=world_pose.tolist())
+            shapes.append(group)
+        snapshot = _project_snapshot(raw, shapes, layout['planning_proxy'], limits)
+        if 'convex_self' in layout:
+            snapshot['convex_self'] = layout['convex_self']
+        return snapshot
 
     def prepare(self, constraints, *, allowed_geom_ids=None, gripper_width=None, need_cpu_pairs=True):
         from collision.planning_policy import planning_signature
@@ -580,12 +658,12 @@ class PlanningProxy:
                     self._ensure_cpu_pairs()
                 return self.snapshot
             geometry_key = (_geometry_signature(checker), key[1])
-            geometry_template = self.snapshot if geometry_key == self._geometry_key else None
+            same_model = geometry_key == self._geometry_key
             raw = export_runtime(checker.backend, checker, constraints, _raw=True,
                                  gripper_width=gripper_width, allowed_geom_ids=allowed_geom_ids,
-                                 _source_template=list(self.source_geometries.values()) if geometry_template is not None else None)
-            snapshot = simplify_snapshot(raw, self.options, point_cache=self._point_cache,
-                                         geometry_template=geometry_template)
+                                 _source_template=list(self.source_geometries.values()) if same_model else None)
+            source_limits = _limits(raw['policy'], raw['geometries'])
+            snapshot = self._geometry_snapshot(raw, geometry_key, source_limits)
             self._geometry_key = geometry_key
             self._base_proxy_policy = dict(snapshot['policy'])
             base_overrides = {tuple(sorted((a, b))): value
@@ -597,7 +675,6 @@ class PlanningProxy:
                 if a['robot'] or b['robot']}
             snapshot['policy'] = self._policy_for_lift_bounds()
             self.source_geometries = {g['id']: g for g in raw['geometries']}
-            source_limits = _limits(raw['policy'], raw['geometries'])
             self.source_limits = {(a['id'], b['id']): source_limits[i, j]
                                   for i, a in enumerate(raw['geometries'])
                                   for j, b in enumerate(raw['geometries'])

@@ -22,6 +22,39 @@ from .PlaceOn import PlaceOn
 
 
 from .PickAndPlace import PickAndPlace
+from .Pour import Pour
+
+
+def expand_dual_tasks(commands, scene):
+    steps = []
+    completion_ids = {}
+    last_dual_task = None
+    authored_ids = {cmd['command_id'] for cmd in commands}
+    if len(authored_ids) != len(commands):
+        raise ValueError('Duplicate command ID')
+    for cmd in commands:
+        cid = cmd['command_id']
+        if last_dual_task is not None and last_dual_task not in cmd.get('depends_on', []):
+            cmd = {**cmd, 'depends_on': [*cmd.get('depends_on', []), last_dual_task]}
+        if cmd['skill_name'] == 'Pour':
+            pour = Pour(cmd, scene)
+            steps.extend(pour.steps)
+            completion_ids[cid] = pour.completion_ids
+            last_dual_task = cid
+        elif (cmd['skill_name'] == 'move_to' and cmd.get('arm') == 'both'
+              and cmd['parameters'].get('target') == 'home'):
+            homes = [dict(cmd, command_id=f'{cid}.{arm}', arm=arm) for arm in ('arm1', 'arm2')]
+            steps.extend(homes)
+            completion_ids[cid] = [home['command_id'] for home in homes]
+            last_dual_task = cid
+        else:
+            steps.append(cmd)
+    # A dependency on a dual-arm command joins both of its terminal motions.
+    for step in steps:
+        if step['command_id'] in completion_ids:
+            raise ValueError(f"Expanded command ID conflicts with task {step['command_id']}")
+    return [dict(step, depends_on=[child for dep in step.get('depends_on', [])
+                                   for child in completion_ids.get(dep, [dep])]) for step in steps]
 
 
 def expand_tasks(commands):

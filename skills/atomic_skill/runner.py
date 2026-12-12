@@ -4,10 +4,11 @@ from __future__ import annotations
 from copy import deepcopy
 import time
 import numpy as np
+from execution.resources import component
 from scipy.spatial.transform import Rotation
 from execution.config import cartesian_tolerances
 
-from demo.interaction.carrying_safety import payload_safety_distance, put_payload_contacts, split_carrying_safety
+from demo.interaction.carrying_safety import PUT_PAYLOAD_LIMIT_M, payload_safety_distance, put_payload_contacts, split_carrying_safety
 from demo.interaction.command_converter import SkillCommandConverter, _deep_merge
 from demo.interaction.object_library import scene_object_by_id
 from skills.atomic_action.motion.common.interaction import DemoInteractionMove, execute_grasp_pose_move, planning_failed_without_motion, pose_request
@@ -68,7 +69,7 @@ class TaskSkillExecutor:
         }, end_effector_rotation=base_rotation)
         self.pour = DemoPourExecutor(resources=resources, backend=backend,
             kinematics=kinematics, execute_motion=execute_motion,
-            synchronizer=synchronizer, checker=checker, report=report)
+            synchronizer=synchronizer, checker=checker, report=report, resolver=resolver)
 
     def execute(self, command, index, state, row, *, candidate_validator=None, prepared_pick=None):
         from contextlib import ExitStack
@@ -89,7 +90,7 @@ class TaskSkillExecutor:
             self._candidate_validator = candidate_validator
             cleanup.callback(setattr, self, "_candidate_validator", None)
             if command['skill_name'] == 'put':
-                cleanup.enter_context(put_payload_contacts(self.checker))
+                cleanup.enter_context(put_payload_contacts(self.checker, command['parameters']['target']))
             if lift and callable(capture) and callable(clear):
                 cleanup.callback(clear)
                 margin = float(self.resources.scene.get('move_defaults', {})
@@ -146,7 +147,8 @@ class TaskSkillExecutor:
                  if transfer and command.get('command_id') in transfer.step_indices else None)
         if phase == 'approach':
             self.stage = 'pick_and_place_planning'
-            _planning_prepare(row, transfer.plan, self, command, state)
+            _planning_prepare(row, transfer.plan, self, command, state,
+                              placement_search=row.setdefault('placement_search', []))
         if phase in {'approach', 'place.approach', 'retreat'}:
             self.stage = phase
             self.report['active_substep'] = phase
@@ -189,7 +191,9 @@ class TaskSkillExecutor:
             and parameters.get('target') not in self.resources.scene.get('named_targets', {})
             and parameters.get('target') not in {'end_effector', '__end_effector__'}
         )
-        if relative_move_to:
+        if skill == 'move_to' and parameters.get('face_peer_arm'):
+            request = self._receiving_move(parameters, state, measured, row)
+        elif relative_move_to:
             target_started = time.perf_counter()
             resolved_move = _planning_prepare(row, self.resolver.resolve, parameters['target'], self.resources, state)
             target_resolve_s = time.perf_counter() - target_started
@@ -394,7 +398,10 @@ class TaskSkillExecutor:
             backend.grasp_approach_goal = previous_grasp_goal
             result['payload_safety_distance_m'] = payload_safety_distance(
                 part['request'].get('constraints', {}).get('safety_distance', 0.),
-                getattr(backend.gripper_controller, 'held_name', None), checker.carrying_safety_distance, put=skill == 'put')
+                getattr(backend.gripper_controller, 'held_name', None), checker.carrying_safety_distance)
+            if skill == 'put' and checker.put_target_bodies and backend.gripper_controller.held_name:
+                result['put_target_id'] = parameters['target']
+                result['put_target_safety_distance_m'] = PUT_PAYLOAD_LIMIT_M
             execution_result = result.get('execution_result')
             if isinstance(execution_result, dict):
                 execution_result.pop('frames', None)
@@ -441,7 +448,8 @@ class TaskSkillExecutor:
                 gripper_defaults = gripper_settings(parameters)
                 grasp_request = {
                     'grasp': {'mode': 'physical'},
-                    'strategy_params': {'hold_force': gripper_defaults['hold_force']},
+                    'strategy_params': {'hold_force': gripper_defaults['hold_force'],
+                                        'close_speed': gripper_defaults['close_speed']},
                 }
                 carrying_distance = pick_carrying_distance
                 previous_grasp_goal = getattr(backend, 'grasp_approach_goal', None)
@@ -501,6 +509,39 @@ class TaskSkillExecutor:
         if row.get('success') and skill in {'pick', 'put'} and resolved is not None:
             self._remember_interaction(command, resolved)
         return row
+
+    def _receiving_move(self, parameters, state, measured, row):
+        from demo.interaction.object_library import control_from_grasp_frame
+        obj = self.backend.gripper_controller.held_name
+        if not obj or not state['gripper']['holding']:
+            raise ValueError('接水臂未持有容器')
+        scene = self.resources.scene
+        base = component(self.resources.robot_object, 'Transform')['position']
+        peer = scene.get('scene_config', {}).get('peer_base_position')
+        if peer is None:
+            raise ValueError('接水就位需要另一机械臂的基座位置')
+        direction = np.asarray(peer, dtype=float) - base
+        direction[2] = 0.
+        length = np.linalg.norm(direction)
+        if length < 1e-8:
+            raise ValueError('无法从两臂基座确定水平接水方向')
+        direction /= length
+        tcp = np.eye(4)
+        tcp[:3, :3], tcp[:3, 3] = measured['rotation_matrix'], measured['position']
+        grasp = tcp @ control_from_grasp_frame(self.resources)
+        center = np.asarray(state['objects'][obj]['position'])
+        object_up = Rotation.from_quat(state['objects'][obj]['quaternion_xyzw']).as_matrix()[:, 2]
+        leveling, _ = Rotation.align_vectors([[0., 0., 1.]], [object_up])
+        forward = leveling.apply(grasp[:3, 2])
+        yaw = np.arctan2(direction[1], direction[0]) - np.arctan2(forward[1], forward[0])
+        turn = Rotation.from_euler('z', yaw) * leveling
+        target = tcp.copy()
+        target[:3, :3] = turn.as_matrix() @ tcp[:3, :3]
+        target[:3, 3] = center + float(parameters['distance_m']) * direction + turn.apply(tcp[:3, 3] - center)
+        row['receiving_pose'] = dict(object=obj, forward_world=direction.tolist(),
+                                     yaw_adjustment_deg=float(turn.as_euler('zyx', degrees=True)[0]))
+        return _deep_merge(scene['move_defaults'], dict(target=pose_request(target),
+            motion=dict(path_type='linear', path_constraint='hard'), planning=dict(mode='direct', allow_replan=False)))
 
     def _remember_interaction(self, command, resolved):
         """Freeze the chosen interaction frame before the target moves again."""

@@ -40,6 +40,7 @@ def planning_state_signature(runtime, checker) -> str:
         sorted(checker.robot_geom_ids),
         sorted(tuple(sorted(pair)) for pair in checker.baseline_allowed_pairs),
         sorted(getattr(checker, "allowed_target_geom_ids", None) or ()),
+        sorted(getattr(checker, "put_target_bodies", ())),
     )
     digest.update(repr(policy).encode())
     return digest.hexdigest()

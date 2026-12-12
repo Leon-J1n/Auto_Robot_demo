@@ -8,11 +8,55 @@ class PlaceOn:
     def __init__(self, command):
         self.parameters = command['parameters']
         target = {'target': self.parameters['target']}
+        self.pickup_id = self.parameters.get('return_to_pickup')
+        if self.pickup_id:
+            self.steps = [
+                {**command, 'command_id': f"{command['command_id']}.{phase}", 'skill_name': skill,
+                 'parameters': params} for phase, skill, params in (
+                    ('approach', 'move_to', {'target': 'end_effector'}),
+                    ('lower', 'move_to', {'target': 'end_effector'}),
+                    ('release', 'release', {**target, 'settle_time': .35}),
+                    ('withdraw', 'move_to', {'target': 'end_effector'}))]
+            return
         self.steps = [
             {**command, 'command_id': f"{command['command_id']}.{phase}",
              'skill_name': phase, 'parameters': dict(params)}
             for phase, params in (('approach', target), ('put', self.parameters), ('retreat', target))
         ]
+
+    def return_motion(self, executor, command, row):
+        from demo.interaction.object_library import rigid_pose
+        from skills.atomic_action.motion.common.interaction import pose_request
+
+        phase = command['command_id'].rsplit('.', 1)[1]
+        name = self.object_name
+        backend = executor.backend
+        if phase != 'withdraw' and (backend.gripper_controller.held_name != name
+                                     or not backend.gripper_controller.get_state()['holding']):
+            raise ValueError(f'PlaceOn requires a secure grasp of {name}')
+        if phase == 'approach':
+            target = dict(type='joint', joint_positions=self.lift_joints)
+            motion = dict(path_type='joint', phase='transit')
+        else:
+            tool = np.eye(4)
+            if phase == 'lower':
+                pose = executor.kinematics.forward(backend.get_joint_positions())
+                tool[:3, :3], tool[:3, 3] = pose['rotation_matrix'], pose['position']
+                actual = backend.get_state()['objects'][name]
+                tool = (rigid_pose(**self.original_pose) @ np.linalg.inv(rigid_pose(**actual)) @ tool)
+                # Release just above the measured support and let gravity seat the object.
+                tool[2, 3] += .004
+            else:
+                if backend.gripper_controller.held_name is not None:
+                    raise ValueError(f'PlaceOn could not release {name}')
+                pregrasp = executor.kinematics.forward(self.pregrasp_joints)
+                tool[:3, 3] = pregrasp['position']
+                tool[:3, :3] = pregrasp['rotation_matrix']
+            target = pose_request(tool)
+            motion = dict(path_type='linear', path_constraint='hard', phase='transit')
+        result = executor.execute_motion(dict(target=target, motion=motion))
+        row.update(result)
+        return row
 
     def descent_validator(self, resources, kin, checker, *, start=None):
         clearance = resources.scene['move_defaults']['constraints']['safety_distance']
@@ -23,7 +67,8 @@ class PlaceOn:
         from planning.planners.direct_planner import DirectPlanner
 
         def validate(q, candidate):
-            linear = validate_descent(kin, checker, q, candidate, clearance)
+            with put_payload_contacts(checker, self.parameters['target']):
+                linear = validate_descent(kin, checker, q, candidate, clearance)
             if linear['success']:
                 return linear
             goal = np.asarray(candidate['world_from_control'])
@@ -37,7 +82,7 @@ class PlaceOn:
                 'target': dict(type='joint', joint_positions=list(q)),
                 'motion': dict(path_type='joint', path_constraint='soft', phase='contact')})
             failures = [linear]
-            with put_payload_contacts(checker):
+            with put_payload_contacts(checker, self.parameters['target']):
                 for method, planner in [('joint', DirectPlanner(collision_checker=checker, joint_limits=kin.limits)),
                                         ('rrt', CollisionFreePlanner(collision_checker=checker, joint_limits=kin.limits,
                                                                      kinematics=kin))]:
@@ -65,6 +110,5 @@ def validate_descent(kin, checker, joints, candidate, clearance):
             path.append(result.solution)
     except IKError as exc:
         return dict(success=False, reason='drawer_descent_ik', message=str(exc))
-    with put_payload_contacts(checker):
-        hit = checker.check_path(path[::-1], resolution=.01, safety_distance=clearance)
+    hit = checker.check_path(path[::-1], resolution=.01, safety_distance=clearance)
     return dict(success=not hit.in_collision, reason='drawer_descent', contacts=list(hit.contacts))

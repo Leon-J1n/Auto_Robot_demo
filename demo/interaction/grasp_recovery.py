@@ -25,7 +25,7 @@ def holding_payload(controller, expected):
     return controller.held_name == expected and bool(controller.get_state().get('holding'))
 
 
-def recover_payload(name, pick, lift_distance, first_attempt, run, sense, held, parent_id, *, on_attempt=None):
+def recover_payload(name, pick, lift_distance, first_attempt, run, sense, held, parent_id, *, on_attempt=None, retreat_after_release=False):
     """Return the number of attempts used, the per-action log and any terminal error."""
     records = []
     final_code = 'PAYLOAD_REGRASP_FAILED'
@@ -43,8 +43,11 @@ def recover_payload(name, pick, lift_distance, first_attempt, run, sense, held, 
                                 success=bool(result.get('success')), error=result.get('error')))
             return result
 
-        for skill, params in [('release', {'settle_time': .25}),
-                              ('move_to', {'target': 'home', 'planning_method': 'joint'})]:
+        departure = [('release', {'settle_time': .25})]
+        if retreat_after_release:
+            departure.append(('retreat', {'target': pick['target']}))
+        departure.append(('move_to', {'target': 'home', 'planning_method': 'joint'}))
+        for skill, params in departure:
             result = action(skill, params)
             if not result.get('success'):
                 return attempt, records, result['error']

@@ -47,7 +47,7 @@ def planning_signature(runtime, checker, *, include_state=True, include_proxy_bo
                 '_lift_clearance_pairs', '_lift_ignored_payload_geoms', 'allowed_target_names',
                 '_physical_closure_target', '_ignore_collisions', 'excluded', 'adjacent',
                 '_arm_environment_geom_pairs', '_arm_link_names',
-                'carrying_safety_distance', 'put_payload_contacts',
+                'carrying_safety_distance', 'put_target_bodies',
                 'geoms', 'tool_geoms', 'robot_bodies', 'dynamic_names', 'body_names',
                 '_lift_ignored_payload_names', 'tcp_site_id')),
             (runtime, ('base_id', 'joint_ids', 'qpos_indices', 'joint_names', 'joint_limits', 'object_ids'))):
@@ -97,7 +97,7 @@ def _pair_topology(checker):
     return result
 
 
-def contact_bodies(checker, name, object_id):
+def contact_bodies(checker, name, object_id, *, exclude_other_objects=False):
     """Resolve one scene object (or a named link) and its MuJoCo descendants."""
     runtime = checker.backend
     if name is None and object_id is None:
@@ -113,9 +113,13 @@ def contact_bodies(checker, name, object_id):
     if not root or root in checker.robot_bodies:
         return set()
     bodies = {int(root)}
+    other_roots = set()
+    if exclude_other_objects:
+        other_roots = {runtime.object_ids.get(obj['object_name_in_scene'])
+                       for obj in runtime.resources.scene['objects']}
     # MuJoCo numbers parents before children.
     for body in range(root + 1, runtime.model.nbody):
-        if int(runtime.model.body_parentid[body]) in bodies:
+        if body not in other_roots and int(runtime.model.body_parentid[body]) in bodies:
             bodies.add(body)
     return bodies
 
@@ -221,7 +225,8 @@ def freeze_policy(checker, joints, safety_distance: float, *, avoid_collision: b
         pair = frozenset((a, b))
         limit = payload_pair_limit(safety_distance, getattr(checker, 'carrying_safety_distance', 0.),
                                    int(first_body), int(second_body), attached_bodies, checker.robot_bodies,
-                                   support=articulated.get(pair, False), put=getattr(checker, 'put_payload_contacts', False))
+                                   support=articulated.get(pair, False),
+                                   put_target_bodies=getattr(checker, 'put_target_bodies', ()))
         if limit != float(safety_distance):
             base_thresholds.append([a, b, limit])
         initial = getattr(checker, '_lift_clearance_pairs', {}).get(pair)

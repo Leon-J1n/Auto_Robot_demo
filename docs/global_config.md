@@ -16,7 +16,8 @@
   "planning": {
     "ik_validation": {
       "position_tolerance_m": 0.01,
-      "orientation_tolerance_rad": 0.05
+      "orientation_tolerance_rad": 0.05,
+      "max_joint_step_rad": 0.5
     },
     "collision_validation": {
       "resolution_rad": 0.02
@@ -49,9 +50,11 @@
 - `planning.ik_validation.position_tolerance_m`：IK 正运动学复核的位置误差上限，当前为 `0.01`m（10mm）。
 - `planning.ik_validation.orientation_tolerance_rad`：IK 旋转误差角上限，当前为 `0.05`rad（约 2.86°）。
 
-IK 两项由运动学服务创建时读取，统一传给 EAIK 候选复核和 Jacobian 收敛判断。
+上述两项容差由运动学服务创建时读取，统一传给 EAIK 候选复核和 Jacobian 收敛判断。
 修改后重新创建运动学服务或重启任务；不改变关节限位、关节连续性阈值、碰撞安全距离。
 它们与执行到位容差及碰撞采样分辨率是不同参数。
+
+倒水圆弧预检和直线轨迹生成使用 `planning.ik_validation.max_joint_step_rad` 限制相邻逆解之间每个关节的角度变化，默认上限为 `0.5` rad（约 28.65°）。运动请求可以通过 `strategy_params.max_joint_step` 指定更小的上限。
 
 两项当前均为 `0.02` rad：前者控制 Direct、TrajOpt 默认检查和最终轨迹复核，
 后者控制 RRT 扩展与 shortcut。场景和请求显式指定的复核分辨率仍可覆盖全局默认值。

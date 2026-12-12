@@ -227,15 +227,21 @@ def _default_output_dir(command_file):
     return command_path.parent / command_path.stem / 'output'
 
 
+def _command_motions(row):
+    phases = row.get('substeps')
+    for phase in phases if isinstance(phases, list) else [row]:
+        if isinstance(phase, dict):
+            motion = phase.get('result')
+            if not isinstance(motion, dict) or 'timing' in phase:
+                motion = phase
+            yield phase.get('phase', 'move'), motion
+
+
 def _write_command_planning_timing(output_dir, index, row):
     """Write compact planning-stage timings for one command and its motion phases."""
     stamp_command(row)
-    phases = row.get('substeps')
-    candidates = phases if isinstance(phases, list) else [row]
     motions = []
-    for item in candidates:
-        if not isinstance(item, dict):
-            continue
+    for phase, item in _command_motions(row):
         timing = item.get('timing')
         if not isinstance(timing, dict):
             continue
@@ -271,7 +277,7 @@ def _write_command_planning_timing(output_dir, index, row):
                 if key in timing_details
             }
         motions.append({
-            'phase': item.get('phase', 'move'),
+            'phase': phase,
             'planner': trajectory.get('planner'),
             'planning_mode': (item.get('selection') or {}).get('planning_mode'),
             'timing_s': timing_s,
@@ -290,6 +296,7 @@ def _write_command_planning_timing(output_dir, index, row):
         'skill_name': row.get('skill_name'),
         'success': row.get('success'),
         'planning_preparation_s': _command_planning_time(row),
+        'retry_planning_s': row.get('retry_planning_s', 0.),
         'target_preparation_s': row.get('target_preparation_s', 0.),
         'target_resolution_timing_s': target_resolution_timing or {},
         'vlm_request_s': _command_vlm_request_time(row),
@@ -323,13 +330,9 @@ def _command_vlm_request_time(row):
 
 def _command_planning_time(row):
     """Sum disjoint preparation intervals; inclusive subtotals take precedence."""
-    phases = row.get('substeps')
-    candidates = phases if isinstance(phases, list) else [row]
-    planning_s = float(row.get('target_preparation_s', 0.))
+    planning_s = float(row.get('target_preparation_s', 0.)) + row.get('retry_planning_s', 0.)
     planning_s += sum(float(item.get('elapsed_s', 0.)) for item in row.get('pose_search_precheck', []))
-    for item in candidates:
-        if not isinstance(item, dict):
-            continue
+    for _, item in _command_motions(row):
         timing = item.get('timing')
         if not isinstance(timing, dict):
             continue
@@ -354,12 +357,8 @@ def _command_planning_time(row):
 
 
 def _command_curobo_warmup_time(row):
-    phases = row.get('substeps')
-    candidates = phases if isinstance(phases, list) else [row]
     durations = []
-    for item in candidates:
-        if not isinstance(item, dict):
-            continue
+    for _, item in _command_motions(row):
         diagnostics = (item.get('trajectory') or {}).get('diagnostics', {})
         if diagnostics.get('curobo', {}).get('planner_reused') is not False:
             continue
@@ -376,11 +375,14 @@ def _print_command_timing(row):
     planning_s = _command_planning_time(row)
     row['planning_preparation_s'] = planning_s
     warmup_s = _command_curobo_warmup_time(row)
-    _print_timing(row.get('command_id', 'unknown'), planning_s, warmup_s, _command_vlm_request_time(row))
+    wall_s = row.get('wall_s') if row.get('skill_name') == 'pour' else None
+    _print_timing(row.get('command_id', 'unknown'), planning_s, warmup_s, _command_vlm_request_time(row), wall_s)
 
 
-def _print_timing(command_id, planning_s, warmup_s, vlm_request_s):
+def _print_timing(command_id, planning_s, warmup_s, vlm_request_s, wall_s=None):
     parts = [f"timing|command={command_id}", f"planning={planning_s:.3f}s"]
+    if wall_s is not None:
+        parts.append(f'wall={wall_s:.3f}s')
     if warmup_s is not None:
         parts.append(f'curobo_warmup={warmup_s:.3f}s')
     if vlm_request_s is not None:
@@ -469,7 +471,7 @@ def _run_global_perception(resolver, commands, resources):
         try:
             result = prepare(resolver, commands, resources)
         except Exception as exc:
-            result = {'status': 'deferred', 'reason': str(exc)}
+            result = {'status': 'failed', 'reason': str(exc)}
         timing = {'command_id': 'global_perception'}
         stamp_command(timing)
     result['elapsed_s'] = perf_counter() - started
@@ -543,7 +545,7 @@ def run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
 def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
          output_dir=None, viewer=False, collision_probe=False,
          object_library_url=None, start_object_library=False, show_collision_geometry=False,
-         collision_model=None, gpu=None):
+         collision_model=None, gpu=None, step_recorder=None):
     from libraries.eaik import load_urdf
     from collision import SimPlatformFCLCollisionChecker
     from planning.trajectory.time_parameterization import prepare_continuous_trajectory
@@ -561,6 +563,8 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
         raise ValueError('commands must be a non-empty array')
     from skills.task_skill import Close, PickUp, PlaceOn, expand_tasks
     commands, handle_tasks, phase_tasks, transfer_tasks = expand_tasks(commands)
+    return_places = {task.pickup_id: task for task in phase_tasks.values()
+                     if isinstance(task, PlaceOn) and task.pickup_id}
     transfer_steps = {step: task for task in transfer_tasks.values() for step in task.step_indices}
     console = _TaskConsole(task['commands'], commands, {**phase_tasks, **handle_tasks, **transfer_steps})
     visual_estimates = infer_visual_targets(commands)
@@ -605,6 +609,14 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
     active_step_logged = True
     active_target_name = None
     row = None
+    if scene_file and step_recorder is None:
+        authored = json.loads(scene_path.read_text(encoding='utf-8'))
+        if authored.get('scene_config', {}).get('arm_count') == 2:
+            from demo.dual_arm import run_dual
+            return run_dual(task, authored, output, catalog=catalog, backend_name=backend_name,
+                            viewer=viewer or show_collision_geometry, collision_probe=collision_probe,
+                            object_library_url=object_library_url, start_object_library=start_object_library,
+                            collision_model=collision_model, gpu=gpu)
     try:
         resources = coordinator.resolve({**task, 'commands': commands}, backend_name)
         if collision_model is not None:
@@ -728,6 +740,8 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
         # Load the selected plugin before SimPlatform: its distribution contains
         # a different mujoco.dll. Windows resolves loaded DLL basenames globally.
         backend = ExecutionBackendRegistry().create(backend_name)
+        if step_recorder is not None:
+            backend.step_recorder = step_recorder
         from demo.collision.grasp_collision import GraspCollisionChecker
         checker_type = GraspCollisionChecker if component(resources.robot_object, 'GripperModel') else SimPlatformFCLCollisionChecker
         checker = checker_type(scene_file=resources.scene_file, scene_data=resources.scene, robot_urdf=resources.robot_urdf,
@@ -766,6 +780,8 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             report['grasp_localization_attempts'] = resolver.grasp_attempts
         else:
             backend.load(resources, output / 'runtime' / backend_name)
+        if step_recorder is not None:
+            step_recorder.initialized(backend, resolver is not None)
         report['consistency'] = coordinator.validate_consistency(resources, kin, checker, backend)
         if isinstance(checker, GraspCollisionChecker):
             checker.bind_backend(backend)
@@ -960,7 +976,13 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             report.pop('active_substep', None)
             startup_frames.append(backend.get_state())
             resolver.operation_ids = infer_operation_ids(commands)
-            report['global_perception'] = _run_global_perception(resolver, commands, resources)
+            report['global_perception'] = (step_recorder.observe(resolver, commands) if step_recorder is not None
+                                           else _run_global_perception(resolver, commands, resources))
+            observation = report['global_perception']
+            if observation.get('status') == 'failed':
+                reason = observation.get('reason') or ', '.join(
+                    f"{key} ({item['target']})" for key, item in observation['missing'].items())
+                raise ValueError(f'起始全局感知未完成：{reason}')
         timing['setup_including_perception'] = perf_counter() - run_started
         def write_task_frame(command_id, substep, frame_state):
             nonlocal frame_index
@@ -979,11 +1001,25 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             from demo.interaction.grasp_recovery import holding_payload, recovery_target, recover_payload
             recovery_history = {}
             recovery_attempts = 0
+            pour_started = None
+            retry_planning_s = 0.
             index = 0
             while index < len(commands):
                 index += 1
                 command = commands[index - 1]
                 command_started = perf_counter()
+                if step_recorder is not None:
+                    _, parent, owner = console.groups[command['command_id']]
+                    starts_placement = (isinstance(owner, PlaceOn) and owner.pickup_id
+                                        and command['command_id'] == owner.steps[0]['command_id'])
+                    step_recorder.start(parent['command_id'], command,
+                                        placement_backend=backend if starts_placement else None)
+                    group_end = owner is None or command['command_id'] == owner.steps[-1]['command_id']
+                    if command['skill_name'] == 'pour' and command['parameters'].get('target_pose_from'):
+                        if pour_started is None:
+                            pour_started = perf_counter()
+                        restore_pour = step_recorder.pour_checkpoint(backend)
+                        frame_offset, first_frame = frames.tell(), frame_index
                 start_command(command['command_id'])
                 active_command = command
                 active_step_logged = False
@@ -1003,6 +1039,10 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                     row = {'command_id': command['command_id'], 'skill_name': command['skill_name']}
                     phase_task = phase_tasks.get(command['command_id'])
                     task_executor.transfer_task = transfer_steps.get(command['command_id'])
+                    place = return_places.get(command['command_id'].rsplit('.', 1)[0])
+                    if isinstance(phase_task, PickUp) and place and command['skill_name'] == 'approach':
+                        place.object_name = active_target_name
+                        place.original_pose = dict(state['objects'][active_target_name])
                     backend.approach_candidate_cost = None
                     parameters = command['parameters']
                     mechanism = command['skill_name'] not in {'push', 'pull'} and bool(parameters.get('link'))
@@ -1088,6 +1128,8 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                                 else:
                                     result['execution_result'].pop('frames', None)
                                     row.update(result, successful_distance_m=distance)
+                            elif isinstance(phase_task, PlaceOn) and phase_task.pickup_id and command['skill_name'] == 'move_to':
+                                phase_task.return_motion(task_executor, command, row)
                             elif task_executor.transfer_task is not None:
                                 task_executor.execute(command, index, state, row)
                             elif isinstance(phase_task, PickUp) and command['skill_name'] in {'approach', 'pick'}:
@@ -1115,8 +1157,9 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                     if obj is not None:
                         console.failed(command, active_target_name)
                         target = obj['object_id_in_scene']
-                        previous_pick = next((cmd for cmd in reversed(commands[:index])
-                            if cmd['skill_name'] == 'pick' and str(cmd['parameters']['target']) == str(target)), None)
+                        previous_pick = command if command['skill_name'] == 'pick' else next(
+                            (cmd for cmd in reversed(commands[:index]) if cmd['skill_name'] == 'pick'
+                             and str(cmd['parameters']['target']) == str(target)), None)
                         pick = previous_pick['parameters'] if previous_pick else {'target': target}
                         pickup = phase_tasks.get(previous_pick['command_id']) if previous_pick else None
                         distance = pickup.distance if isinstance(pickup, PickUp) else .05
@@ -1175,9 +1218,15 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                         def held(expected):
                             return holding_payload(backend.gripper_controller, expected)
 
+                        selection = (row.get('target_resolution') or {}).get('selected', {})
+                        side_pick_failed = (command['skill_name'] == 'pick'
+                                            and selection.get('pose_source') == 'aabb_center_side'
+                                            and (row.get('error') or {}).get('error_code') == 'GRASP_NOT_CONFIRMED'
+                                            and str(target) in task_executor._interaction_history)
                         try:
                             recovery_attempts, actions, failure = recover_payload(name, pick, distance,
                                 recovery_attempts + 1, recovery_action, sense, held, command['command_id'],
+                                retreat_after_release=side_pick_failed,
                                 on_attempt=lambda n: print(f"recovery: {command['skill_name']}.recovery{n}", flush=True))
                         finally:
                             active_command = command
@@ -1201,6 +1250,11 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                     row['grasp_recovery'] = recovery_history[command['command_id']]
                 if row.get('success') and command['skill_name'] in {'put', 'release'}:
                     recovery_attempts = 0
+                if place and isinstance(phase_task, PickUp) and row.get('success'):
+                    if command['skill_name'] == 'lift_up':
+                        place.lift_joints = backend.get_joint_positions().tolist()
+                    elif command['skill_name'] == 'approach':
+                        place.pregrasp_joints = backend.get_joint_positions().tolist()
                 display_status = row.get('status')
                 display_error = row.get('error')
                 # Temporary best-effort mode: preserve the original suspend
@@ -1215,10 +1269,34 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                     row['status'] = 'success'
                     row['completion'] = 'partial'
                 row['wall_s'] = perf_counter() - command_started
+                if retry_planning_s:
+                    row['retry_planning_s'] = retry_planning_s
+                if step_recorder is not None and group_end:
+                    decision = step_recorder.completed(backend, row)
+                    if isinstance(decision, dict):
+                        retry_planning_s = _command_planning_time(row)
+                        restore_pour()
+                        # The discarded preview advanced the measurement clock.
+                        # Let the next command sync observe the restored state.
+                        blackboard.simulation_time = float(backend.data.time)
+                        frames.seek(frame_offset)
+                        frames.truncate()
+                        frame_index = first_frame
+                        commands[index - 1] = dict(command, parameters=dict(
+                            command['parameters'], gripper_configuration=decision['gripper_configuration']))
+                        index -= 1
+                        continue
+                    if pour_started is not None:
+                        row['wall_s'] = perf_counter() - pour_started
+                        pour_started = None
+                        retry_planning_s = 0.
                 _write_command_planning_timing(output, index, row)
                 report['steps'].append(row)
                 _write_command_report(output, index, row)
                 console.finish(command, row, active_target_name, display_error, stage, display_status)
+                if (step_recorder is not None and command['skill_name'] == 'pour'
+                        and command['parameters'].get('target_pose_from') and row.get('success')):
+                    step_recorder.pour_completed()
                 active_step_logged = True
                 if not row.get('success'):
                     report.update(final_state=backend.get_state(), frame_count=frame_index,
@@ -1239,7 +1317,9 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             if row is None:
                 row = {'command_id': active_command.get('command_id'),
                        'skill_name': active_command.get('skill_name')}
-            row.setdefault('success', False)
+            row['success'] = False
+            if row.get('status') == 'success':
+                row['status'] = 'error'
             row.setdefault('error', error)
             row['wall_s'] = perf_counter() - command_started
             _write_command_planning_timing(output, index, row)
