@@ -3,8 +3,8 @@ from copy import deepcopy
 
 import numpy as np
 
-from demo.interaction.object_library import GraspResolutionError, model_id_for, scene_object_by_id
-from demo.interaction.relative_placement import placement_parameters, validate_relative_point
+from demo.interaction.object_library import GraspResolutionError, model_id_for, scene_object_by_id, uses_aabb_side_grasp
+from demo.interaction.relative_placement import placement_parameters, region_points, validate_relative_point
 from demo.interaction.visual_targets import infer_operation_ids
 
 
@@ -18,7 +18,7 @@ def _hint(frame, world):
 
 
 def prepare(resolver, commands, resources):
-    from demo.interaction.grasp_localization import target_mask
+    from demo.interaction.grasp_localization import _crop, target_mask
     board, backend = resolver.blackboard, resolver.backend
     resolver.operation_ids = infer_operation_ids(commands)
     state = backend.get_state()
@@ -26,7 +26,7 @@ def prepare(resolver, commands, resources):
     frame = backend.get_camera_frame('global')
     labels = backend.camera_body_labels(frame)
     operations, contexts, deferred = [], {}, {}
-    grasp_masks = {}
+    masks = {}
     for command in commands:
         skill = command['skill_name']
         if skill not in ('pick', 'put'):
@@ -41,6 +41,8 @@ def prepare(resolver, commands, resources):
         resolver.set_command_context(key)
         target = resolver._visual_target(params['target'], kind)
         if target is None:
+            continue
+        if kind == 'grasp' and uses_aabb_side_grasp(obj):
             continue
         if kind == 'grasp' and resolver.is_visual_handle(params['target'], resources):
             continue  # Handle localization requires an explicit model link.
@@ -64,8 +66,6 @@ def prepare(resolver, commands, resources):
             body = region['support_body_id']
             center = region['region_center_world']
         hint = _hint(frame, np.asarray(center))
-        if hint is None:
-            continue
         if kind == 'grasp':
             try:
                 mask = target_mask(backend, frame, name, target, handle=False, closing=key in resolver.closing_grasps,
@@ -73,49 +73,95 @@ def prepare(resolver, commands, resources):
             except GraspResolutionError as exc:
                 deferred[key] = str(exc)
                 continue
-            grasp_masks[key] = mask
+        else:
+            mask = (labels == body) & np.isfinite(frame.depth) & (frame.depth > 0)
+            if region:
+                _, pixels = region_points(frame, region)
+                region_mask = np.zeros_like(mask)
+                if len(pixels):
+                    region_mask[tuple(pixels.T)] = True
+                mask &= region_mask
+        if not mask.any():
+            deferred[key] = '目标表面在起始帧中没有可见有效深度'
+            continue
+        masks[key] = mask
+        if kind == 'grasp':
+            # A tall object's authored origin can be on the table. Project the
+            # centre of its visible upper surface for the overhead VLM hint.
+            ys, xs = np.nonzero(mask)
+            depths = frame.depth[ys, xs]
+            intr = frame.intrinsics
+            camera_points = np.column_stack(((xs-intr.cx)*depths/intr.fx,
+                                             -(ys-intr.cy)*depths/intr.fy, -depths))
+            heights = camera_points @ frame.camera_pose.rotation_matrix[2]
+            top = heights >= np.percentile(heights, 85)
+            hint = [np.median(xs[top]) / (mask.shape[1]-1), np.median(ys[top]) / (mask.shape[0]-1)]
+        if hint is None:
+            ys, xs = np.nonzero(mask)
+            hint = [float(xs.mean() / (mask.shape[1]-1)), float(ys.mean() / (mask.shape[0]-1))]
         operations.append(dict(command_id=key, point_type=kind, target=target.get('target_description', anchor),
                                hint_xy=hint, **relation))
         contexts[key] = (name, anchor, body, region)
+    errors = {}
+    try:
+        estimates = resolver.estimator.estimate_operations(frame, operations) if operations else {}
+    except ValueError as exc:
+        errors['batch'] = str(exc)
+        estimates = {}
+    missing = {}
+    accepted = {}
     for op in operations:
         key = op['command_id']
-        if op['point_type'] == 'grasp':
-            resolver.grasp_attempts.setdefault(key, []).append(dict(attempt=1, camera=frame.camera_id,
-                sequence=frame.sequence, source='global_perception', reason='全局观察未确认目标点'))
-    estimates = resolver.estimator.estimate_operations(frame, operations) if operations else {}
-    for key, estimate in estimates.items():
         name, anchor, body, region = contexts[key]
-        u, v = (estimate['pixel'][axis] for axis in 'xy')
-        if key in grasp_masks:
-            record = resolver.grasp_attempts[key][-1]
-            record.update(pixel=estimate['pixel'], world_point=estimate['world_point'], depth_m=estimate['depth_m'])
-            mask = grasp_masks[key]
-            if not mask[v, u] or (estimate.get('confidence') is not None and estimate['confidence'] < .5):
-                record['reason'] = '全局抓取点未通过目标归属校验'
-                deferred[key] = record['reason']
-                continue
-            record.pop('reason', None)
-            record['accepted'] = True
-            body = int(labels[v, u])
-            visible_name = backend.model.body(body).name
-            if visible_name in board.objects:
-                anchor = visible_name
-            estimate['localization_attempts'] = [dict(record)]
-        elif labels[v, u] != body or not np.isfinite(frame.depth[v, u]):
-            deferred[key] = 'pixel does not show the intended surface'
-            continue
-        if region:
+        mask = masks[key]
+        grasp = op['point_type'] == 'grasp'
+        attempts = resolver.grasp_attempts.setdefault(key, []) if grasp else []
+        for attempt in range(1, 4):
+            record = dict(attempt=attempt, camera=frame.camera_id, sequence=frame.sequence,
+                          source='global_perception')
+            attempts.append(record)
             try:
-                validate_relative_point(estimate, region)
-            except GraspResolutionError as exc:
-                deferred[key] = str(exc)
+                if attempt == 1:
+                    estimate = estimates.get(key)
+                else:
+                    view, origin = _crop(frame, mask, 28 if attempt == 2 else 8)
+                    left, top = origin
+                    ys, xs = np.nonzero(mask)
+                    hint = [(xs.mean()-left)/max(view.intrinsics.width-1, 1),
+                            (ys.mean()-top)/max(view.intrinsics.height-1, 1)]
+                    record.update(crop_origin=origin, image_size=[view.intrinsics.width, view.intrinsics.height])
+                    result = resolver.estimator.estimate_operations(view, [{**op, 'hint_xy': hint}])
+                    estimate = result.get(key)
+                    if estimate is not None:
+                        estimate = resolver._restore_crop_pixel(estimate, origin)
+                if estimate is None:
+                    raise ValueError('未返回有效候选点')
+                u, v = (estimate['pixel'][axis] for axis in 'xy')
+                record.update(pixel=estimate['pixel'], world_point=estimate['world_point'], depth_m=estimate['depth_m'])
+                if not mask[v, u] or (estimate.get('confidence') is not None and estimate['confidence'] < .5):
+                    raise ValueError('候选点未通过目标表面或置信度校验')
+                if region:
+                    validate_relative_point(estimate, region)
+            except (ValueError, GraspResolutionError) as exc:
+                record['reason'] = str(exc)
                 continue
-        board.operation_candidates[key] = dict(estimate=estimate, target=name, anchor=anchor,
-                                               support_body_id=int(body), status='available')
+            record['accepted'] = True
+            if grasp:
+                body = int(labels[v, u])
+                visible_name = backend.model.body(body).name
+                if visible_name in board.objects:
+                    anchor = visible_name
+                estimate['localization_attempts'] = deepcopy(attempts)
+            accepted[key] = dict(target=name, point_type=op['point_type'], attempts=deepcopy(attempts),
+                                 estimate=deepcopy(estimate))
+            board.operation_candidates[key] = dict(estimate=estimate, target=name, anchor=anchor,
+                                                   support_body_id=int(body), status='available')
+            break
+        else:
+            missing[key] = dict(target=name, attempts=attempts)
     resolver.observed_objects = deepcopy(board.objects)
-    for key in contexts.keys() - estimates.keys():
-        deferred[key] = 'no valid visual point'
-    return dict(requested=len(operations), accepted=len(board.operation_candidates), deferred=deferred)
+    return dict(status='failed' if missing else 'ready', requested=len(operations),
+                accepted=len(accepted), candidates=accepted, deferred=deferred, missing=missing, errors=errors)
 
 
 def current_candidate(resolver, state):

@@ -59,7 +59,7 @@ def picks_for_push(commands):
     holding = {}
     closing = set()
     for command in commands:
-        arm = command.get('arm', 'single')
+        arm = ('arm1' if command.get('arm', 'single') == 'single' else command['arm'])
         skill = command['skill_name']
         if skill == 'pick':
             holding[arm] = str(command['command_id'])
@@ -76,7 +76,7 @@ def infer_operation_ids(commands):
     last = {}
     for index, command in enumerate(commands):
         key = str(command.get('command_id', index))
-        target = (command.get('arm', 'single'), str(command.get('parameters', {}).get('target')))
+        target = (('arm1' if command.get('arm', 'single') == 'single' else command['arm']), str(command.get('parameters', {}).get('target')))
         if command['skill_name'] in ('pick', 'put'):
             last[target] = result[key] = key
         elif command['skill_name'] == 'retreat' and target in last:
@@ -85,7 +85,7 @@ def infer_operation_ids(commands):
     for index in reversed(range(len(commands))):
         command = commands[index]
         key = str(command.get('command_id', index))
-        target = (command.get('arm', 'single'), str(command.get('parameters', {}).get('target')))
+        target = (('arm1' if command.get('arm', 'single') == 'single' else command['arm']), str(command.get('parameters', {}).get('target')))
         if command['skill_name'] in ('pick', 'put'):
             following[target] = key
         elif command['skill_name'] in ('approach', 'move_to') and target in following:

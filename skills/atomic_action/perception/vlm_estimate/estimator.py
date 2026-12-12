@@ -56,14 +56,10 @@ class VLMPointEstimator:
         if (allow_axis_retry and point_type == 'grasp' and result.get('axis_status') == 'invalid'
                 and not result.get('axis_depth_failure')):
             reason = result['axis_reason']
-            retry_instruction = ((instruction.strip() + '\n') if instruction else '') + (
-                f'上一次长轴参考点不可用：{reason}。请重新判断是否为细长物体；'
-                '若是，在抓取点两侧的可见表面内部选取两个局部长轴参考点，'
-                '避开背景、轮廓和遮挡；无明确方向时返回 is_elongated=false、axis_points=null。')
             try:
                 result = self.estimate(
                     frame.rgb, frame.depth, frame.intrinsics, frame.camera_pose,
-                    point_type=point_type, target=target, instruction=retry_instruction)
+                    point_type=point_type, target=target, instruction=instruction)
                 request_times.append(float(result.get('vlm_request_s', 0.0)))
             except ValueError as exc:
                 # A bad retry must not discard the first valid grasp point.
@@ -169,14 +165,25 @@ class VLMPointEstimator:
         """Locate independently visible operations in a single full-frame request."""
         prompt = (
             "Identify visible interaction points in this overhead image. For pick choose the "
-            "visible grasp surface. For put choose an empty support surface in the requested region. "
+            "center of its visible upper surface for a vertical grasp. For a rectangular package, "
+            "report its longer horizontal axis on that surface; a round fruit has no long axis. "
+            "For put choose an empty support surface in the requested region. "
             "For put with relation at, stay within the central 80% of the target length and width. "
             "hint_xy is a normalized approximate location. Return one JSON object keyed by command ID. "
             "Use null when unavailable or occluded. Otherwise return normalized x,y (origin top left), "
             "and for picks is_elongated and axis_points as two normalized {x,y} points when elongated. "
             + json.dumps(operations, ensure_ascii=False))
         output, elapsed = self._request_image(frame.rgb, prompt)
-        items = json.loads(output)
+        content = output.strip()
+        if content.startswith("```") and content.endswith("```"):
+            header, _, body = content.partition("\n")
+            if header.strip().lower() in {"```", "```json"}:
+                content = body[:-3].strip()
+        try:
+            items = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid global VLM JSON ({len(output)} characters, "
+                             f"offset {exc.pos}): {output[:120]!r}") from exc
         if not isinstance(items, dict):
             raise ValueError("Expected an object keyed by command ID")
         estimates = {}

@@ -45,6 +45,8 @@ class UserErrorMessagesTests(unittest.TestCase):
         self.assertIn('目标路径受阻', self.message('COLLISION_DETECTED'))
         self.assertIn('规划超时', self.message('PLANNING_TIMEOUT', failed_stage='target_resolution'))
         self.assertIn('机械臂未能到达目标位置', self.message('EXECUTION_TIMEOUT'))
+        self.assertIn('推拉运动执行超时，夹爪已失去稳定接触',
+                      self.message('EXECUTION_TIMEOUT', details={'stroke_contact_lost': True}))
 
 
 if __name__ == '__main__':

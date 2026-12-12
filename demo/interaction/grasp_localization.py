@@ -107,8 +107,6 @@ def locate(resolver, name, target, *, target_id, handle, camera_id, wrist=False)
         instruction = '请选目标把手横杆可见表面上的抓取点。' if handle else '请选目标物体可见表面上的抓取点。'
         if wrist:
             instruction += '这是腕部精定位，只修正位置，返回 is_elongated=false。'
-        if reason:
-            instruction += '上次定位被拒绝：' + reason + '。请重新观察，避开背景、桌面和轮廓边缘。'
         record = dict(attempt=len(attempts)+1, camera=frame.camera_id, sequence=frame.sequence,
                       crop_origin=origin, image_size=[view.intrinsics.width, view.intrinsics.height])
         attempts.append(record)

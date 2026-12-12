@@ -10,11 +10,10 @@ import numpy as np
 from skills.atomic_action.perception.vlm_estimate import VLMPointEstimator
 from demo.interaction.object_library import (
     GraspResolutionError, ObjectLibraryGraspResolver,
-    control_from_grasp_frame, model_id_for, rigid_pose, scene_object_by_id,
+    control_from_grasp_frame, model_id_for, rigid_pose, scene_object_by_id, uses_aabb_side_grasp,
 )
 from execution.resources import component
-from demo.interaction.grasp_depth_search import (GRASP_DEPTHS_M, validate_depth_candidate,
-                                                 floor_fallback_candidates)
+from demo.interaction.grasp_depth_search import validate_depth_candidate
 from demo.interaction.grasp_localization import locate, MAX_PERCEPTION_ATTEMPTS
 from sensors.camera import CameraIntrinsics
 from demo.interaction.placement_fallback import random_center_estimates
@@ -43,10 +42,10 @@ def _model_bounds(metadata):
     return lower, upper
 
 
-def _placement_bounds(metadata, obj):
+def _scaled_model_bounds(metadata, obj):
     scale = np.asarray(component(obj, 'Transform').get('scale', [1, 1, 1]), dtype=float)
     if scale.shape != (3,) or not np.isfinite(scale).all() or np.any(scale <= 0):
-        raise GraspResolutionError('Placement target scale must contain three finite positive values')
+        raise GraspResolutionError('Target scale must contain three finite positive values')
     lower, upper = _model_bounds(metadata)
     return lower * scale, upper * scale
 
@@ -67,12 +66,23 @@ def _check_placement_xy(estimate, object_pose, bounds):
         raise _OutsidePlacementArea('放置点超出目标长宽中央 80% 的区域')
 
 
-def _world_aabb_top_z(object_pose, lower, upper):
-    """Return the highest world-Z corner of the object's local AABB."""
+def _world_aabb_z_limits(object_pose, lower, upper):
     world_from_object = rigid_pose(object_pose['position'], object_pose['quaternion_xyzw'])
     corners = np.asarray(list(product(*zip(lower, upper))), dtype=float)
     world = corners @ world_from_object[:3, :3].T + world_from_object[:3, 3]
-    return float(np.max(world[:, 2]))
+    return float(np.min(world[:, 2])), float(np.max(world[:, 2]))
+
+
+def _set_fixed_grasp_height(grasp, estimate, object_pose, bounds):
+    bottom, top = _world_aabb_z_limits(object_pose, *bounds)
+    height = top - bottom
+    # Include an exactly 30 mm box in the half-height case after frame conversion.
+    depth = .030 if height > .030 + 1e-12 else height / 2
+    surface_z = float(grasp[2, 3])
+    grasp[2, 3] = top - depth
+    estimate.update(grasp_height_source='model_aabb', grasp_aabb_z_limits_m=[bottom, top],
+                    grasp_depth_from_top_m=depth,
+                    grasp_depth_offset_m=surface_z - grasp[2, 3])
 
 
 def _placement_heights(estimate):
@@ -88,7 +98,7 @@ def _anchor_to_aabb_top(estimate, object_pose, bounds):
     lower, upper = bounds
     source = dict(estimate['world_point'])
     anchor = dict(source)
-    anchor['z'] = _world_aabb_top_z(object_pose, lower, upper)
+    _, anchor['z'] = _world_aabb_z_limits(object_pose, lower, upper)
     estimate['rgbd_world_point'] = source
     estimate['placement_aabb_top_world'] = anchor.copy()
     estimate['world_point'] = anchor
@@ -289,104 +299,7 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                     return evidence
                 return super().select(resolved, kin, checker, seed,
                     **{**kwargs, 'candidate_validator': validate_fixed})
-            if not resolved.get('depth_search_pending'):
-                return super().select(resolved, kin, checker, seed, **kwargs)
-            attempts = []
-            caller_validator = kwargs.get('candidate_validator')
-            def validate(q, candidate):
-                evidence = validate_depth_candidate(
-                    resolved, candidate, q, kin, checker, seed, kwargs.get('safety_distance', .003))
-                if evidence['success'] and caller_validator is not None:
-                    return caller_validator(q, candidate)
-                return evidence
-            for depth in resolved.get('visual_estimate', {}).get('grasp_depth_candidates_m', GRASP_DEPTHS_M):
-                group = [c for c in resolved['candidates'] if c['grasp_depth_offset_m'] == depth]
-                if not group:
-                    continue
-                precheck = getattr(checker, 'check_gripper_pose', None)
-                precheck_results = []
-                if callable(precheck):
-                    from demo.interaction.table_clearance import table_floor
-                    survivors = []
-                    is_handle = resolved.get('visual_estimate', {}).get('grasp_type') == 'handle'
-                    for candidate in group:
-                        started = perf_counter()
-                        try:
-                            floor_z = None
-                            if not is_handle and hasattr(getattr(checker, 'backend', None), 'model'):
-                                floor_z = table_floor(checker.backend,
-                                    np.asarray(candidate['world_from_grasp'], dtype=float)[:3, 3])
-                            hit = precheck(candidate['world_from_control'],
-                                safety_distance=kwargs.get('safety_distance', .003),
-                                gripper_width=checker.backend.gripper_controller.maximum_width, floor_z=floor_z)
-                        except Exception as exc:
-                            survivors.append(candidate)
-                            precheck_results.append({'status': 'unavailable',
-                                'error_type': type(exc).__name__, 'elapsed_s': perf_counter() - started})
-                            continue
-                        if hit.in_collision:
-                            precheck_results.append({'status': 'rejected',
-                                'contacts': list(hit.contacts), 'elapsed_s': perf_counter() - started})
-                        else:
-                            survivors.append(candidate)
-                            precheck_results.append({'status': 'clear',
-                                'elapsed_s': perf_counter() - started})
-                    group = survivors
-                    if not group:
-                        attempts.append({'grasp_depth_offset_m': depth, 'success': False,
-                            'gripper_pose_precheck': precheck_results,
-                            'error': {'error_code': 'TARGET_POSE_COLLISION',
-                                'failed_stage': 'target_resolution',
-                                'error_message': 'Gripper geometry collides at this grasp depth',
-                                'rejected': [{'reason': 'gripper_pose_collision',
-                                    'contacts': result['contacts']}
-                                    for result in precheck_results if result['status'] == 'rejected']}})
-                        continue
-                try:
-                    choice = super().select(
-                        {**resolved, 'candidates': group}, kin, checker, seed,
-                        **{**kwargs, 'candidate_validator': validate})
-                except GraspResolutionError as exc:
-                    details = getattr(exc, 'details', {})
-                    attempts.append({'grasp_depth_offset_m': depth, 'success': False,
-                                     'gripper_pose_precheck': precheck_results,
-                                     'error': details or {'error_message': str(exc)}})
-                    continue
-                attempts.append({'grasp_depth_offset_m': depth, 'success': True,
-                                 'gripper_pose_precheck': precheck_results,
-                                 'rejected': choice.get('rejected', [])})
-                choice['grasp_depth_attempts'] = attempts
-                return choice
-            if resolved.get('visual_estimate', {}).get('grasp_type') == 'handle':
-                error = GraspResolutionError('把手正面抓取候选均不可行，未执行接近')
-                error.details = {'error_code': 'GRASP_DEPTH_SEARCH_FAILED',
-                    'error_message': str(error), 'failed_stage': 'target_resolution',
-                    'details': {'depth_attempts': attempts},
-                    'rejected': [item for attempt in attempts
-                                 for item in attempt['error'].get('rejected', [])]}
-                raise error
-            fallback_candidates = floor_fallback_candidates(
-                resolved, checker, seed, safety_distance=kwargs.get('safety_distance', .003))
-            fallback = {'used': True, 'success': False, 'candidates': fallback_candidates}
-            try:
-                choice = super().select({**resolved, 'candidates': fallback_candidates},
-                    kin, checker, seed, **{**kwargs, 'grasp_index': None,
-                                          'candidate_validator': validate})
-            except GraspResolutionError as exc:
-                fallback['error'] = getattr(exc, 'details', {}) or {'error_message': str(exc)}
-            else:
-                fallback.update(success=True, selected=choice['selected']['floor_fallback'],
-                                rejected=choice.get('rejected', []))
-                choice.update(grasp_depth_attempts=attempts, grasp_floor_fallback=fallback)
-                return choice
-            error = GraspResolutionError('0～30 mm 抓深候选及桌面底限兜底均不可行，未执行下探')
-            error.details = {'error_code': 'GRASP_DEPTH_SEARCH_FAILED',
-                             'error_message': str(error), 'failed_stage': 'target_resolution',
-                             'details': {'depth_attempts': attempts, 'floor_fallback': fallback},
-                             'rejected': [item for attempt in attempts
-                                          for item in attempt['error'].get('rejected', [])]
-                                         + fallback['error'].get('rejected', [])}
-            raise error
+            return super().select(resolved, kin, checker, seed, **kwargs)
         finally:
             self.backend.contact_target = previous_target
             self.backend.contact_target_object_id = previous_id
@@ -654,14 +567,10 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
             evidence = dict(evidence, preflight_only=False, yaw_selected=True, depth_selected=True,
                             grasp_depth_offset_m=selected.get(
                                 'grasp_depth_offset_m', evidence.get('grasp_depth_offset_m', 0.)),
-                            grasp_depth_attempts=resolved.get(
-                                'grasp_depth_attempts', evidence.get('grasp_depth_attempts', [])),
                             selected_yaw_offset_rad=selected.get(
                                 'yaw_offset_rad', evidence.get('selected_yaw_offset_rad', 0.)))
             if resolved.get('closure_validation') is not None:
                 evidence['grasp_depth_preflight'] = resolved['closure_validation']
-            if resolved.get('grasp_floor_fallback') is not None:
-                evidence['grasp_floor_fallback'] = resolved['grasp_floor_fallback']
             point = np.asarray(selected['world_from_grasp'])[:3, 3]
             evidence['target_point_world'] = dict(zip('xyz', map(float, point)))
             evidence['grasp_point_world'] = evidence['target_point_world'].copy()
@@ -741,19 +650,20 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
             refined = deepcopy(resolved)
             new_surface = np.array([estimate['world_point'][key] for key in 'xyz'])
             transform = np.asarray(resolved['control_from_grasp'])
-            depths = ([-float(evidence.get('grasp_shallow_offset_m', .015))] if vertical
-                      else list(evidence.get('grasp_depth_candidates_m', GRASP_DEPTHS_M)))
-            candidates = []
-            for depth in depths:
-                pose = grasp.copy()
-                pose[:3, 3] = new_surface + depth * pose[:3, 2]
-                candidate = deepcopy(resolved['selected'])
-                candidate.pop('floor_fallback', None)
-                candidate.update(world_from_grasp=pose.tolist(),
-                    world_from_control=(pose @ np.linalg.inv(transform)).tolist(),
-                    pose_source='vlm_rgbd_grasp', grasp_depth_offset_m=depth)
-                candidates.append(candidate)
+            pose = grasp.copy()
+            pose[:3, 3] = new_surface
             updated = deepcopy(evidence)
+            if vertical:
+                depth = -float(evidence.get('grasp_shallow_offset_m', .015))
+                pose[:3, 3] += depth * pose[:3, 2]
+            else:
+                obj = scene_object_by_id(resources.scene, resolved['target_id'])
+                bounds = _scaled_model_bounds(self.blackboard.model(self.client, model_id_for(obj)), obj)
+                _set_fixed_grasp_height(pose, updated, self.blackboard.require_pose(name), bounds)
+                depth = updated['grasp_depth_offset_m']
+            candidate = dict(resolved['selected'], world_from_grasp=pose.tolist(),
+                             world_from_control=(pose @ np.linalg.inv(transform)).tolist(),
+                             pose_source='vlm_rgbd_grasp', grasp_depth_offset_m=depth)
             # New observation supplies position only; retain the selected axis evidence.
             updated.update({key: value for key, value in estimate.items()
                             if not key.startswith(('axis_', 'long_axis')) and key != 'is_elongated'})
@@ -766,8 +676,7 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                 updated.pop(key, None)
                 refined.pop(key, None)
             refined.pop('closure_validation', None)
-            refined.update(candidates=candidates, visual_estimate=updated,
-                fixed_grasp_validation_pending=vertical, depth_search_pending=not vertical)
+            refined.update(candidates=[candidate], visual_estimate=updated, fixed_grasp_validation_pending=True)
             safety_distance = float(resources.scene.get('move_defaults', {}).get('constraints', {}).get('safety_distance', .003))
             if deferred:
                 choice = self.select_approach(refined, checker, safety_distance=safety_distance)
@@ -784,6 +693,8 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
         except Exception as exc:
             if stage is not None:
                 timings[stage] = perf_counter() - stage_started
+            if isinstance(exc, GraspResolutionError) and getattr(exc, 'details', {}).get('error_code') == 'GRASP_POSE_INFEASIBLE':
+                raise
             error = refinement_error('腕部抓取精定位失败：' + str(exc),
                 cause=getattr(exc, 'details', {'type': type(exc).__name__}),
                 target_id=resolved['target_id'], substage=stage, timing_s=timings,
@@ -849,6 +760,40 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                 'vlm_error_type': type(exc).__name__}
             return estimate
 
+    def _side_grasp(self, obj, object_pose, resources, model_id):
+        name = obj['object_name_in_scene']
+        lower, upper = _scaled_model_bounds(self.blackboard.model(self.client, model_id), obj)
+        world = rigid_pose(object_pose['position'], object_pose['quaternion_xyzw'])
+        center = world[:3, :3] @ ((lower + upper) / 2) + world[:3, 3]
+        base = component(resources.robot_object, 'Transform')
+        # The narrower vertical face is perpendicular to the longer footprint axis.
+        axis = int(np.argmax((upper - lower)[:2]))
+        forward = world[:3, axis].copy()
+        toward_center = center - np.asarray(base.get('position', [0., 0., 0.]))
+        layout = resources.scene.get('scene_config', {})
+        if name in layout.get('face_peer_on_pick', []):
+            toward_center = np.asarray(layout['peer_base_position']) - base['position']
+        if np.dot(forward[:2], toward_center[:2]) < 0.:
+            forward *= -1.
+        forward[2] = 0.
+        length = np.linalg.norm(forward)
+        if length < 1e-8:
+            raise GraspResolutionError('机械臂正前方缺少水平分量，无法确定正向侧抓姿态')
+        forward /= length
+        up = np.array([0., 0., 1.])
+        calibration = control_from_grasp_frame(resources)
+        grasp_from_control = np.linalg.inv(calibration)
+        # Fix wrist roll about the forward axis so the wrist camera stays on top.
+        grasp = np.eye(4)
+        grasp[:3, :3] = np.column_stack((up, np.cross(forward, up), forward))
+        grasp[:3, 3] = center
+        candidate = dict(grasp_index=0, pose_source='aabb_center_side',
+                         world_from_object=world.tolist(), world_from_grasp=grasp.tolist(),
+                         world_from_control=(grasp @ grasp_from_control).tolist())
+        return dict(target_id=obj['object_id_in_scene'], target_name=name, model_id=model_id,
+                    model_name=name, candidates=[candidate], control_from_grasp=calibration.tolist(),
+                    blackboard_revision=self.blackboard.revision)
+
     def resolve(self, target_id, resources, state, *, preflight=False):
         link = self.handle_links.get(self.operation_id)
         if link and self.point_type == 'grasp':
@@ -877,6 +822,8 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
         self.blackboard.register(obj['object_id_in_scene'], name, model_id)
         object_pose = self.blackboard.require_pose(name)
         point_type = target['point_type']
+        if point_type == 'grasp' and uses_aabb_side_grasp(obj):
+            return self._side_grasp(obj, object_pose, resources, model_id)
         handle = self.is_visual_handle(target_id, resources)
         if point_type == 'grasp' and handle and not link:
             raise GraspResolutionError('抽屉或柜门把手抓取必须在 command.parameters.link 中指定模型 link')
@@ -935,7 +882,7 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                 elif opening is None:
                     labels = self.backend.camera_body_labels(frame)
                     frame = replace(frame, depth=np.where(labels == self.backend.object_ids[name], frame.depth, np.nan))
-                    placement_bounds = _placement_bounds(place_metadata, obj)
+                    placement_bounds = _scaled_model_bounds(place_metadata, obj)
                     frame, crop_origin = _target_crop(frame, object_pose, placement_bounds)
                 if not vertical_place:
                     self._placement_contexts[str(target_id)] = {
@@ -954,6 +901,10 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                     if region is not None:
                         validate_relative_point(estimate, region)
                 elif point_type == 'grasp':
+                    entry = self.blackboard.operation_candidates.get(self.operation_id)
+                    if entry and entry['status'] == 'scene_changed':
+                        self.grasp_attempts.pop(self.operation_id, None)
+                        entry['status'] = 'relocalizing'
                     estimate, _ = locate(self, name, target, target_id=target_id, handle=False,
                                          camera_id=target.get('camera_id', 'global'))
                 elif vertical_place:
@@ -1011,12 +962,8 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
                 grasp[:3, :3] = opening.downward_rotation if opening is not None else _DOWNWARD_PLACE_ROTATION
             surface_point = np.array([estimate['world_point'][axis] for axis in 'xyz'], dtype=float)
             if point_type == 'grasp':
-                # Cache the surface anchor; depth is selected later by ordered feasibility checks.
                 grasp[:3, 3] = surface_point
-                shallow = estimate.get('grasp_shallow_offset_m', 0.)
-                depths = [round(depth - shallow, 6) for depth in GRASP_DEPTHS_M]
-                estimate.update(depth_selected=False, grasp_depth_candidates_m=depths,
-                                depth_search_enabled=True)
+                estimate.update(depth_selected=False, depth_search_enabled=False)
             else:
                 gripper = state.get('gripper') or {}
                 held_name = gripper.get('object_id')
@@ -1059,19 +1006,19 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
         pending = (point_type == 'grasp' and not evidence.get('depth_selected')
                    and candidate['pose_source'] != 'blackboard_contact_link')
         if pending:
+            grasp = np.array(grasp, copy=True)
+            metadata = self.blackboard.model(self.client, model_id)
+            _set_fixed_grasp_height(grasp, evidence, object_pose, _scaled_model_bounds(metadata, obj))
+            evidence['target_point_world'] = dict(zip('xyz', map(float, grasp[:3, 3])))
+            evidence['grasp_point_world'] = evidence['target_point_world'].copy()
             candidates = []
-            for depth in evidence.get('grasp_depth_candidates_m', GRASP_DEPTHS_M):
-                if depth > evidence.get('max_grasp_depth_m', float('inf')):
-                    continue
-                shifted = grasp.copy()
-                shifted[:3, 3] += depth * shifted[:3, 2]
-                for yaw in ((0., float(np.pi)) if evidence.get('long_axis_aligned') else (0.,)):
-                    pose = shifted.copy()
-                    if yaw:
-                        pose[:3, :2] *= -1
-                    candidates.append({**candidate, 'grasp_depth_offset_m': depth,
-                        'yaw_offset_rad': yaw, 'world_from_grasp': pose.tolist(),
-                        'world_from_control': (pose @ np.linalg.inv(transform)).tolist()})
+            for yaw in ((0., float(np.pi)) if evidence.get('long_axis_aligned') else (0.,)):
+                pose = grasp.copy()
+                if yaw:
+                    pose[:3, :2] *= -1
+                candidates.append({**candidate, 'grasp_depth_offset_m': evidence['grasp_depth_offset_m'],
+                    'yaw_offset_rad': yaw, 'world_from_grasp': pose.tolist(),
+                    'world_from_control': (pose @ np.linalg.inv(transform)).tolist()})
         elif point_type == 'grasp':
             candidate['grasp_depth_offset_m'] = evidence.get('grasp_depth_offset_m', 0.)
             candidate['yaw_offset_rad'] = evidence.get('selected_yaw_offset_rad', 0.)
@@ -1095,8 +1042,7 @@ class VLMGraspResolver(ObjectLibraryGraspResolver):
             'control_from_grasp': transform.tolist(),
             'blackboard_revision': self.blackboard.revision,
             'candidates': candidates,
-            'depth_search_pending': pending,
-            'fixed_grasp_validation_pending': False,
+            'fixed_grasp_validation_pending': pending,
             'placement_height_search_pending': placement_pending,
             'depth_search_move_defaults': resources.scene.get('move_defaults', {}),
             'visual_estimate': evidence,

@@ -54,6 +54,8 @@ def user_error(error, *, target_name=None, fallback='操作未能完成，请检
     target = error.get('target_name') or details.get('target_name') or target
     if code == 'PAYLOAD_NOT_FOUND':
         return '抓取物丢失', f'恢复次数已用完，重新感知时未找到 {target}。'
+    if code == 'EXECUTION_TIMEOUT' and details.get('stroke_contact_lost'):
+        return '机械臂运动', '推拉运动执行超时，夹爪已失去稳定接触。'
     if code == 'PAYLOAD_REGRASP_FAILED':
         return '抓取失败', f'恢复次数已用完，未能重新稳定抓持 {target}。'
     if code == 'GRIPPER_OPENING_TIMEOUT' or (
@@ -61,6 +63,8 @@ def user_error(error, *, target_name=None, fallback='操作未能完成，请检
         return '夹爪操作', '夹爪张开超时，请检查夹爪是否受阻或设备状态。'
     if code == 'GRASP_LOCALIZATION_FAILED':
         return '抓取定位', error.get('error_message') or f'无法确认 {target} 的抓取点。'
+    if code == 'GRASP_POSE_INFEASIBLE':
+        return '目标位置', '目标抓取位姿不可行。'
     if code == 'PLACEMENT_REGION_UNOBSERVED':
         return '区域不可见', f'无法观察到 {target} 的指定放置区域，请调整视角或移开遮挡物。'
     if code in {'GRASP_FAILED', 'GRASP_NOT_CONFIRMED', 'CONTACT_LOST'}:
@@ -202,6 +206,7 @@ _ERROR_CATEGORY_BY_CODE = {
     'NO_VALID_CANDIDATE': '目标解析',
     'WRIST_GRASP_REFINEMENT_FAILED': '目标解析', 'PLACEMENT_REGION_UNOBSERVED': '目标解析',
     # Target pose feasibility.
+    'GRASP_POSE_INFEASIBLE': '目标可行性',
     'TARGET_UNREACHABLE': '目标可行性', 'TARGET_POSE_UNREACHABLE': '目标可行性',
     'TARGET_POSE_COLLISION': '目标可行性', 'NO_VALID_TARGET_POSE': '目标可行性',
     'GRASP_DEPTH_SEARCH_FAILED': '目标可行性', 'PLACEMENT_HEIGHT_SEARCH_FAILED': '目标可行性',

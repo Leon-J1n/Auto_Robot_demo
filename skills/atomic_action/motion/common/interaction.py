@@ -114,8 +114,8 @@ class DemoInteractionMove:
         base['target'] = pose_request(np.asarray(resolved['candidates'][0]['world_from_control']))
         base = validate_move_request(base)
         validator = None
-        if closure_request is not None and not resolved.get('depth_search_pending'):
-            # A pending VLM depth search performs this static check itself.
+        if closure_request is not None and not resolved.get('fixed_grasp_validation_pending'):
+            # The fixed visual grasp validator already checks the open gripper.
             from demo.interaction.table_clearance import table_floor, validate_grasp_geometry
             def validator(q, candidate):
                 point = np.asarray(candidate['world_from_grasp'])[:3, 3]

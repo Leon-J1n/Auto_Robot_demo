@@ -18,6 +18,18 @@ class GraspResolutionError(RuntimeError):
     pass
 
 
+def _selection_error(resolved, error):
+    if resolved.get('visual_estimate', {}).get('grasp_height_source') != 'model_aabb':
+        return error
+    for attempt in error.details.get('rejected', ()):
+        if attempt.get('phase') not in (None, 'approach', 'pick') or attempt.get('reason') == 'pickup_lift_ik':
+            return error
+    failure = GraspResolutionError('目标抓取位姿不可行。')
+    failure.details = {**error.details, 'cause_code': error.details['error_code'],
+                       'error_code': 'GRASP_POSE_INFEASIBLE', 'error_message': str(failure)}
+    return failure
+
+
 def rigid_pose(position, quaternion_xyzw):
     p, q = np.asarray(position, dtype=float), np.asarray(quaternion_xyzw, dtype=float)
     if p.shape != (3,) or q.shape != (4,) or not np.isfinite(np.r_[p, q]).all() or not np.isclose(np.linalg.norm(q), 1):
@@ -33,6 +45,10 @@ def scene_object_by_id(scene, target_id):
     if len(matches) != 1:
         raise GraspResolutionError(f'Unknown or ambiguous scene target ID: {target_id}')
     return matches[0]
+
+
+def uses_aabb_side_grasp(obj):
+    return component(obj, 'Semantic').get('semantic_name', '').casefold() in {'mug', 'bottle'}
 
 
 def model_id_for(obj):
@@ -159,7 +175,7 @@ class ObjectLibraryGraspResolver:
         error = GraspResolutionError('No grasp candidate passed the gripper pose precheck')
         error.details = {'error_code': 'GRASP_PRECHECK_FAILED', 'failed_stage': 'target_resolution',
                          'error_message': str(error), 'rejected': attempts}
-        raise error
+        raise _selection_error(resolved, error)
 
     @staticmethod
     def select(resolved, kin, checker, seed, *, safety_distance=.003, grasp_index=None, prefer_direct=False, candidate_validator=None, candidate_passes=None, candidate_bands=None):
@@ -210,7 +226,7 @@ class ObjectLibraryGraspResolver:
                 'error_message': str(error),
                 'rejected': rejected,
             }
-            raise error
+            raise _selection_error(resolved, error)
         options.sort(key=lambda item: item[0])
         collision_free = []
         had_collision_free = False
@@ -245,7 +261,7 @@ class ObjectLibraryGraspResolver:
             error = GraspResolutionError('候选抓取位姿的几何或接触路径检查均未通过')
             error.details = {'error_code': 'GRASP_PRECHECK_FAILED', 'failed_stage': 'grasp_precheck',
                              'recoverable': True, 'rejected': rejected}
-            raise error
+            raise _selection_error(resolved, error)
         if not collision_free:
             error = GraspResolutionError(f'No reachable collision-free grasp candidate: {rejected}')
             reasons = {item['reason'] for item in rejected}
@@ -257,7 +273,7 @@ class ObjectLibraryGraspResolver:
                 'error_message': str(error),
                 'rejected': rejected,
             }
-            raise error
+            raise _selection_error(resolved, error)
         options = collision_free
         choice = options[0]
         for option in options if prefer_direct else ():

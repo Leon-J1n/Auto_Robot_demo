@@ -6,7 +6,7 @@
 
 | 名称 | 抓取位置 | 抓取姿态 |
 | --- | --- | --- |
-| 平面抓取估计 | VLM 抓取像素结合 RGB-D 深度回投得到表面点，再搜索抓取深度 | 沿世界竖直向下接近；细长物体根据长轴的水平投影调整夹爪朝向 |
+| 平面抓取估计 | VLM 抓取像素结合 RGB-D 深度回投得到抓取点的 XY，按包围盒高度确定 Z | 沿世界竖直向下接近；细长物体根据长轴的水平投影调整夹爪朝向 |
 | 垂面抓取估计 | VLM 抓取像素结合 RGB-D 深度回投得到表面点，沿朝外法向固定抓浅 1.5 cm | 将抓取点转换到 target 局部坐标系，匹配其局部 AABB 的最近表面；将朝外法向转换回世界坐标，沿反法向接近，长轴暂取与表面平行的水平方向 |
 
 “平面抓取估计”指已有的桌面向下抓取逻辑；“垂面抓取估计”指当前约定的侧面抓取方案。
@@ -66,8 +66,7 @@ contain another instance. Handle grasps retain their existing full-frame view.
 垂面把手抓取仍使用完整图像；两者均不按原抓取点裁剪。
 两种方案均保留已选夹爪朝向。
 垂面新表面点仍沿原朝外法向偏移 1.5 cm，不进行抓深搜索。
-平面从缓存闭合中心减去已选抓深，恢复原表面点用于偏移检查；在精定位后的
-表面点上重新执行原有抓深搜索及桌面净空检查（包含原桌面底限兜底），不重复叠加旧抓深。
+平面从缓存闭合中心减去已选抓深，恢复原表面点用于偏移检查；用精定位后的 XY 和目标当前包围盒计算固定 Z，并检查桌面净空。
 平面二次感知不要求长轴参考点，首次估计的朝向继续使用。
 置信度须至少 0.5，三维坐标必须有效。精定位点与粗定位点的偏移记录在
 `wrist_refinement.correction_world_m` 中，但不再用固定距离阈值否决精定位点。
@@ -127,7 +126,7 @@ the same logical grasp (index 0); the selected variant is cached so approach
 and pick reuse it. Cached poses continue to follow target motion. Fixed grasp
 and place orientations both use Rz(+90 degrees) @ Rx(180 degrees), keeping
 grasp-frame Z vertically downward. Model AABB supplies the ordinary grasp crop
-and placement calculations, but not grasp-point acceptance, yaw or depth selection.
+and fixed grasp height, as well as placement calculations. RGB-D supplies grasp XY and yaw.
 The resolver accepts the selected RGB-D grasp point without model-bound or
 visible-surface checks and without a point-reselection retry. Basic normalized
 coordinate and valid metric depth checks remain necessary for back-projection.
@@ -178,36 +177,16 @@ the trigger, sampled points, and height attempts; total failure preserves
 both primary and fallback rejection diagnostics internally. User-facing errors
 report placement failure causes without describing the fallback. Grasp perception is unchanged.
 
-## Grasp-depth search
+## Fixed downward grasp height
 
-The resolver caches the RGB-D surface anchor first, then searches offsets of
-30, 20, 10, 0 and -10 mm (a 10 mm step) along the grasp approach axis.
-Negative depth places the grasp center above the selected surface point;
--10 mm is 10 mm above it for the downward grasp orientation.
-The top of named static table geometry (including its visible surface when
-the collision proxy is thinner) below the target is used as
-an absolute world-Z floor. After physical closure in the isolated trial, the
-lowest point across all Robotiq collision links must be strictly above that
-floor; touching or going below fails the candidate. The measurement uses
-runtime geometry and transforms, not object metadata AABB. Missing table or
-gripper geometry reports an explicit error. Table height, closed-tool minimum
-height and clearance are retained in `table_clearance` diagnostics.
-No object dimensions, AABB thickness or finger-length formula prunes this list.
-For each depth, yaw variants and IK branches are checked before moving to a
-shallower depth. Endpoint IK/collision checks are followed by a collision-checked
-vertical contact path from a prepoint 100, 70, 40 or 30 mm above the goal, and
-opening/closing confirmation on an isolated MuJoCo model/data copy. Confirmation
-must concern the requested target, not a neighboring object. The live robot is
-not moved during this search. The transit to the prepoint and actual execution
-continue through the ordinary motion planners and contact monitoring.
-
-The deepest candidate that passes preflight is cached with its yaw. Subsequent
-commands reuse that pose and maintain it as the target moves; they do not
-reselect depth. This preflight adds computation to the first pose request and
-does not guarantee that the later physical grasp will succeed. Failures across
-all depths raise `GRASP_DEPTH_SEARCH_FAILED` and retain per-depth diagnostics.
-Blackboard estimate evidence records `depth_selected`, `grasp_depth_offset_m`,
-`grasp_depth_candidates_m`, and `grasp_depth_attempts`.
+The resolver transforms the scaled model AABB corners into the world frame.
+For a world-Z height above 30 mm, the grasp center is 30 mm below the top.
+For heights up to and including 30 mm, it is halfway between the bottom and top.
+The global and wrist observations supply XY. Available yaw variants, IK branches,
+open-gripper clearance and the contact path are checked at this single height.
+If the grasp pose is infeasible, the console reports “目标抓取位姿不可行。”
+The selected pose is cached for pick. Diagnostics record the world Z bounds
+in `grasp_aabb_z_limits_m` and the depth below the top in `grasp_depth_from_top_m`.
 
 VLM connection settings live in the project-root `config/vlm.json` (ignored by
 Git). The default configuration targets the local OpenAI-compatible
