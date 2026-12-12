@@ -6,6 +6,7 @@ import numpy as np
 from demo.interaction.object_library import GraspResolutionError, model_id_for, scene_object_by_id, uses_aabb_side_grasp
 from demo.interaction.relative_placement import placement_parameters, region_points, validate_relative_point
 from demo.interaction.visual_targets import infer_operation_ids
+from demo.interaction.vlm_grasp import aabb_placement_estimate
 
 
 def _hint(frame, world):
@@ -101,7 +102,7 @@ def prepare(resolver, commands, resources):
             hint = [float(xs.mean() / (mask.shape[1]-1)), float(ys.mean() / (mask.shape[0]-1))]
         operations.append(dict(command_id=key, point_type=kind, target=target.get('target_description', anchor),
                                hint_xy=hint, **relation))
-        contexts[key] = (name, anchor, body, region)
+        contexts[key] = (name, anchor, body, region, obj)
     errors = {}
     try:
         estimates = resolver.estimator.estimate_operations(frame, operations) if operations else {}
@@ -112,7 +113,7 @@ def prepare(resolver, commands, resources):
     accepted = {}
     for op in operations:
         key = op['command_id']
-        name, anchor, body, region = contexts[key]
+        name, anchor, body, region, obj = contexts[key]
         mask = masks[key]
         grasp = op['point_type'] == 'grasp'
         attempts = resolver.grasp_attempts.setdefault(key, []) if grasp else []
@@ -152,13 +153,21 @@ def prepare(resolver, commands, resources):
                 if visible_name in board.objects:
                     anchor = visible_name
                 estimate['localization_attempts'] = deepcopy(attempts)
-            accepted[key] = dict(target=name, point_type=op['point_type'], attempts=deepcopy(attempts),
-                                 estimate=deepcopy(estimate))
-            board.operation_candidates[key] = dict(estimate=estimate, target=name, anchor=anchor,
-                                                   support_body_id=int(body), status='available')
             break
         else:
-            missing[key] = dict(target=name, attempts=attempts)
+            if grasp or op['relation'] != 'at' or anchor != name:
+                missing[key] = dict(target=name, attempts=attempts)
+                continue
+            try:
+                estimate = aabb_placement_estimate(board.model(resolver.client, model_id_for(obj)),
+                                                   obj, board.require_pose(name))
+            except (ValueError, GraspResolutionError) as exc:
+                missing[key] = dict(target=name, attempts=attempts, fallback_error=str(exc))
+                continue
+        accepted[key] = dict(target=name, point_type=op['point_type'], attempts=deepcopy(attempts),
+                             estimate=deepcopy(estimate))
+        board.operation_candidates[key] = dict(estimate=estimate, target=name, anchor=anchor,
+                                               support_body_id=int(body), status='available')
     resolver.observed_objects = deepcopy(board.objects)
     return dict(status='failed' if missing else 'ready', requested=len(operations),
                 accepted=len(accepted), candidates=accepted, deferred=deferred, missing=missing, errors=errors)

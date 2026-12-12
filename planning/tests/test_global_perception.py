@@ -12,6 +12,7 @@ from demo.interaction.vlm_grasp import VLMGraspResolver
 from sensors.camera import CameraFrame, CameraIntrinsics, CameraPose
 from demo.interaction.object_library import GraspResolutionError
 from demo.interaction.relative_placement import validate_relative_point
+from execution.runtime.state import TargetBlackboard
 
 
 class GlobalPerceptionTests(unittest.TestCase):
@@ -30,19 +31,24 @@ class GlobalPerceptionTests(unittest.TestCase):
         self.assertEqual(estimates['2']['observation_source'], 'global_preobservation')
         estimator._request_image.assert_called_once()
 
-    def test_visible_place_retries_on_original_frame_or_blocks(self):
+    def test_visible_place_retries_on_original_frame_then_uses_world_aabb(self):
         frame = CameraFrame("global", 0., 7, np.zeros((9, 9, 3), np.uint8),
                             np.ones((9, 9)), CameraIntrinsics(9, 9, 1., 1., 4., 4.),
                             CameraPose(np.zeros(3), np.eye(3), np.array([1., 0., 0., 0.])))
         estimator = VLMPointEstimator.__new__(VLMPointEstimator)
-        scene = {"objects": [{"object_id_in_scene": 1, "object_name_in_scene": "Tray"}]}
+        scene = {"objects": [{"object_id_in_scene": 1, "object_name_in_scene": "Tray", "components": [
+            dict(component_type='MetadataRef', properties=dict(type='model', object_id=2)),
+            dict(component_type='Transform', properties=dict(scale=[2., 1., 1.]))]}]}
         commands = [dict(command_id="1", skill_name="put", parameters={"target": 1})]
         for succeeds in (True, False):
             with self.subTest(succeeds=succeeds):
                 resolver = Mock(handle_links={}, grasp_attempts={}, estimator=estimator)
                 resolver.blackboard.objects = {}
                 resolver.blackboard.operation_candidates = {}
-                resolver.blackboard.require_pose.return_value = {"position": [0., 0., -1.]}
+                resolver.blackboard.require_pose.return_value = {
+                    "position": [0., 0., -1.], "quaternion_xyzw": [0., 2**-.5, 0., 2**-.5]}
+                resolver.blackboard.model.return_value = {'geometric_properties': {
+                    'AABB': [.04, 0., .02, -.02, .01, -.01]}}
                 resolver.backend.get_camera_frame.return_value = frame
                 resolver.backend.camera_body_labels.return_value = np.ones((9, 9), dtype=int)
                 resolver.backend.object_ids = {"Tray": 1}
@@ -52,9 +58,40 @@ class GlobalPerceptionTests(unittest.TestCase):
                 estimator._request_image = Mock(side_effect=[(reply, 0.) for reply in replies])
                 result = prepare(resolver, commands, SimpleNamespace(scene=scene))
                 resolver.backend.get_camera_frame.assert_called_once_with("global")
-                self.assertEqual(result["status"], "ready" if succeeds else "failed")
-                self.assertEqual(result["accepted"], int(succeeds))
-                self.assertEqual("1" in result["missing"], not succeeds)
+                self.assertEqual(result["status"], "ready")
+                self.assertEqual(result["missing"], {})
+                self.assertEqual(estimator._request_image.call_count, 2 if succeeds else 3)
+                estimate = resolver.blackboard.operation_candidates["1"]["estimate"]
+                if succeeds:
+                    resolver.blackboard.model.assert_not_called()
+                else:
+                    np.testing.assert_allclose([estimate['world_point'][axis] for axis in 'xyz'],
+                                               [0., 0., -.99], atol=1e-12)
+                    self.assertEqual(estimate['placement_height_candidates_m'], [0.])
+
+    def test_place_replan_keeps_fallback_at_world_z_offset(self):
+        board, client, backend = TargetBlackboard(), Mock(base_url='local', uid=0), Mock()
+        client.get_model.return_value = {'geometric_properties': {'AABB': [.4, .3, .04]}}
+        obj = dict(object_id_in_scene=1, object_name_in_scene='Tray', components=[
+            dict(component_type='MetadataRef', properties=dict(type='model', object_id=2))])
+        resources = SimpleNamespace(scene={'objects': [obj]})
+        resolver = VLMGraspResolver(client, board, backend, estimator=Mock(),
+            visual_targets=[dict(target_id=1, point_type='place', place_cycle_id='put')],
+            command_point_types={'put': 'place'})
+        resolver.operation_ids = {'put': 'put'}
+        resolver.set_command_context('put')
+        board.operation_candidates['put'] = dict(status='available', target='Tray',
+            estimate=dict(position_source='target_aabb_center_plus_50mm'))
+        state = dict(objects={'Tray': dict(position=[1., 2., .6], quaternion_xyzw=[0., 0., 0., 1.])},
+                     gripper=dict(holding=True, object_id='Cube'))
+        with patch('demo.interaction.vlm_grasp.control_from_grasp_frame', return_value=np.eye(4)):
+            for i, preflight in enumerate((True, False, False)):
+                state['objects']['Tray'].update(position=[1. + i, 2., .6],
+                                               quaternion_xyzw=[0., 2**-.5, 0., 2**-.5] if i == 2 else [0., 0., 0., 1.])
+                result = resolver.resolve(1, resources, state, preflight=preflight)
+                candidate, = result['candidates']
+                np.testing.assert_allclose(np.asarray(candidate['world_from_grasp'])[:3, 3], [1. + i, 2., .65])
+        backend.get_camera_frame.assert_not_called()
 
     def test_side_grasps_use_scaled_rotated_box_center_without_vlm(self):
         for semantic in ('Mug', 'bottle'):

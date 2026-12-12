@@ -134,6 +134,12 @@ Axis-reference validation/retry is separate and remains in place.
 
 ## Placement estimate lifetime
 
+For ordinary placement on or inside an object, startup perception tries the
+full frame and then two crops. If all three attempts fail, it uses the center
+of the target's scaled world AABB plus 50 mm along world Z as the release point.
+Replanning the same put recomputes this point from the current target pose.
+The planner checks reachability and collisions at that height.
+
 Each `put` command starts a distinct placement cycle, identified by that put's
 command ID. Its nearest bound `approach` and `retreat` share the cycle ID, as
 inferred from the command sequence without extra command-file configuration.
