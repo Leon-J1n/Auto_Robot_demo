@@ -3,14 +3,16 @@
   "request_id": "place-apple-in-basket-004",
   "description": "抓起苹果放到篮子里",
   "scene_id": 4,
-  "scene_version": 3,
+  "scene_version": 4,
   "commands": [
     {
       "command_id": "1",
       "skill_name": "approach",
       "parameters": {
         "target": 7
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "2",
@@ -18,42 +20,54 @@
       "parameters": {
         "target": 7,
         "hold_force": 15.0
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "3",
       "skill_name": "lift_up",
       "parameters": {
         "distance": 0.02
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "4",
       "skill_name": "retreat",
       "parameters": {
         "target": 7
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "5",
       "skill_name": "approach",
       "parameters": {
         "target": 12
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "6",
       "skill_name": "put",
       "parameters": {
         "target": 12
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "7",
       "skill_name": "retreat",
       "parameters": {
         "target": 12
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     }
   ],
   "scene_file": "ur10_table_sorting.json"

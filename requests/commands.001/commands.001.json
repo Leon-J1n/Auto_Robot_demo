@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "request_id": "end-effector-relative-directions-001",
   "scene_id": 1,
-  "scene_version": 3,
+  "scene_version": 4,
   "commands": [
     {
       "command_id": "1",
@@ -11,7 +11,9 @@
         "target": "end_effector",
         "relation": "below",
         "distance_m": 0.15
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "2",
@@ -20,7 +22,9 @@
         "target": "end_effector",
         "relation": "left",
         "distance_m": 0.1
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "3",
@@ -29,7 +33,9 @@
         "target": "end_effector",
         "relation": "right",
         "distance_m": 0.1
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "4",
@@ -38,7 +44,9 @@
         "target": "end_effector",
         "relation": "front",
         "distance_m": 0.1
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "5",
@@ -47,14 +55,18 @@
         "target": "end_effector",
         "relation": "behind",
         "distance_m": 0.1
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "6",
       "skill_name": "move_to",
       "parameters": {
         "target": "home"
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     }
   ],
   "scene_file": "ur3_table_empty.json"

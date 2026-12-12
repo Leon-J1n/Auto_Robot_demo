@@ -2,35 +2,21 @@
   "schema_version": "2.0",
   "request_id": "open-close-drawer-007",
   "scene_id": 7,
-  "scene_version": 3,
+  "scene_version": 5,
   "commands": [
     {
       "command_id": "1",
-      "skill_name": "PickAndPlace",
-      "parameters": {
-        "PickUp": {
-          "target": 11,
-          "hold_force": 25.0,
-          "distance": 0.02
-        },
-        "PlaceOn": {
-          "target": 10,
-          "relation": "left",
-          "distance_m": 0.1
-        }
-      }
-    },
-    {
-      "command_id": "2",
       "skill_name": "Open",
       "parameters": {
         "target": 9,
         "link": "Nightstand0017_drawer01",
         "distance": 0.15
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
-      "command_id": "3",
+      "command_id": "2",
       "skill_name": "PickAndPlace",
       "parameters": {
         "PickUp": {
@@ -41,24 +27,30 @@
         "PlaceOn": {
           "target": 9
         }
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
-      "command_id": "4",
+      "command_id": "3",
       "skill_name": "Close",
       "parameters": {
         "target": 9,
         "link": "Nightstand0017_drawer01",
         "distance": 0.15
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
-      "command_id": "5",
+      "command_id": "4",
       "skill_name": "move_to",
       "parameters": {
         "target": "home",
         "planning_method": "joint"
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     }
   ],
   "scene_file": "ur5_table_push_pull.json"

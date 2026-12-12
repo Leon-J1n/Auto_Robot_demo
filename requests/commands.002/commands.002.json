@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "request_id": "pick-apple-return-home-002",
   "scene_id": 2,
-  "scene_version": 3,
+  "scene_version": 4,
   "commands": [
     {
       "command_id": "1",
@@ -11,7 +11,9 @@
         "target": "end_effector",
         "relation": "front",
         "distance_m": 0.1
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "2",
@@ -20,7 +22,9 @@
         "target": "end_effector",
         "relation": "below",
         "distance_m": 0.1
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "3",
@@ -28,7 +32,9 @@
       "parameters": {
         "target": "home",
         "planning_method": "joint"
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     }
   ],
   "scene_file": "piper_table_apple.json"

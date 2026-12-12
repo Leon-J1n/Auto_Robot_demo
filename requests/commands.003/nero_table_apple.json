@@ -1,6 +1,6 @@
 {
   "scene_schema_version": 1,
-  "scene_version": 3,
+  "scene_version": 4,
   "scene_id": 3,
   "scene_name": "nero_table_apple",
   "scene_name_Chinese": "Nero 桌面苹果场景",
@@ -118,7 +118,9 @@
           "component_type": "RobotDriver",
           "properties": {
             "role": "passive",
-            "joint_sequence": [],
+            "joint_sequence": {
+              "model": []
+            },
             "joint_limits": {}
           }
         },
@@ -196,15 +198,22 @@
         {
           "component_type": "RobotDriver",
           "properties": {
-            "joint_sequence": [
-              "joint1",
-              "joint2",
-              "joint3",
-              "joint4",
-              "joint5",
-              "joint6",
-              "joint7"
-            ],
+            "joint_sequence": {
+              "arms": {
+                "arm1": [
+                  "joint1",
+                  "joint2",
+                  "joint3",
+                  "joint4",
+                  "joint5",
+                  "joint6",
+                  "joint7"
+                ]
+              },
+              "mobile_base": [],
+              "lift": [],
+              "grippers": {}
+            },
             "joint_limits": {
               "joint1": [
                 -2.70526,
@@ -246,7 +255,9 @@
             },
             "available_connect_joints": [
               "joint7"
-            ]
+            ],
+            "arm_count": 1,
+            "gripper_count": 0
           }
         },
         {
@@ -322,9 +333,16 @@
         {
           "component_type": "RobotDriver",
           "properties": {
-            "joint_sequence": [
-              "robotiq_2f85_right_driver_joint"
-            ],
+            "joint_sequence": {
+              "arms": {},
+              "mobile_base": [],
+              "lift": [],
+              "grippers": {
+                "arm1": [
+                  "robotiq_2f85_right_driver_joint"
+                ]
+              }
+            },
             "available_connect_joints": [
               "robotiq_2f85_base_joint"
             ],
@@ -333,7 +351,9 @@
                 0.0,
                 0.8
               ]
-            }
+            },
+            "arm_count": 0,
+            "gripper_count": 1
           }
         },
         {
@@ -671,5 +691,15 @@
         }
       ]
     }
-  ]
+  ],
+  "scene_config": {
+    "arm_count": 1,
+    "arms": [
+      {
+        "arm_name": "arm1",
+        "object_id_in_scene": 2,
+        "arm_in_robot": "arm1"
+      }
+    ]
+  }
 }

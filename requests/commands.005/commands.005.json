@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "request_id": "aaa",
   "scene_id": 3,
-  "scene_version": 3,
+  "scene_version": 4,
   "commands": [
     {
       "command_id": "1",
@@ -16,7 +16,9 @@
         "PlaceOn": {
           "target": 13
         }
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "2",
@@ -30,14 +32,18 @@
         "PlaceOn": {
           "target": 13
         }
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     },
     {
       "command_id": "3",
       "skill_name": "move_to",
       "parameters": {
         "target": "home"
-      }
+      },
+      "arm": "arm1",
+      "depends_on": []
     }
   ],
   "scene_file": "ur5_table_sorting.json"

@@ -1,9 +1,21 @@
 {
   "scene_schema_version": 1,
-  "scene_version": 3,
+  "scene_version": 4,
   "scene_id": 3,
   "scene_name": "ur5_table_sorting",
   "scene_name_Chinese": "收纳物品",
+  "scene_name_zh-CN": "收纳物品",
+  "scene_name_en-US": "Object Storage",
+  "scene_config": {
+    "arm_count": 1,
+    "arms": [
+      {
+        "arm_name": "arm1",
+        "object_id_in_scene": 2,
+        "arm_in_robot": "arm1"
+      }
+    ]
+  },
   "objects": [
     {
       "object_id_in_scene": 0,
@@ -96,7 +108,7 @@
               1.0
             ],
             "scale": [
-              1,
+              0.8,
               1,
               1
             ],
@@ -118,7 +130,9 @@
           "component_type": "RobotDriver",
           "properties": {
             "role": "passive",
-            "joint_sequence": [],
+            "joint_sequence": {
+              "model": []
+            },
             "joint_limits": {}
           }
         },
@@ -196,14 +210,23 @@
         {
           "component_type": "RobotDriver",
           "properties": {
-            "joint_sequence": [
-              "shoulder_pan_joint",
-              "shoulder_lift_joint",
-              "elbow_joint",
-              "wrist_1_joint",
-              "wrist_2_joint",
-              "wrist_3_joint"
-            ],
+            "arm_count": 1,
+            "gripper_count": 0,
+            "joint_sequence": {
+              "arms": {
+                "arm1": [
+                  "shoulder_pan_joint",
+                  "shoulder_lift_joint",
+                  "elbow_joint",
+                  "wrist_1_joint",
+                  "wrist_2_joint",
+                  "wrist_3_joint"
+                ]
+              },
+              "mobile_base": [],
+              "lift": [],
+              "grippers": {}
+            },
             "joint_limits": {
               "shoulder_pan_joint": [
                 -6.28319,
@@ -301,9 +324,18 @@
         {
           "component_type": "RobotDriver",
           "properties": {
-            "joint_sequence": [
-              "robotiq_2f85_right_driver_joint"
-            ],
+            "arm_count": 0,
+            "gripper_count": 1,
+            "joint_sequence": {
+              "arms": {},
+              "mobile_base": [],
+              "lift": [],
+              "grippers": {
+                "arm1": [
+                  "robotiq_2f85_right_driver_joint"
+                ]
+              }
+            },
             "available_connect_joints": [
               "robotiq_2f85_base_joint"
             ],
@@ -381,13 +413,13 @@
           "properties": {
             "position": [
               0,
-              -0.045,
-              0.03
+              -0.05,
+              0.045
             ],
             "quaternion_xyzw": [
               0.0,
-              0.0,
-              1.0,
+              0.1736,
+              0.9848,
               0.0
             ],
             "scale": [
@@ -722,7 +754,7 @@
           "properties": {
             "position": [
               -0.007999999999999997,
-              -0.28500000000000014,
+              -0.15,
               0.609238
             ],
             "quaternion_xyzw": [
@@ -911,7 +943,7 @@
           "properties": {
             "position": [
               -0.2,
-              0.15499999999999994,
+              0.055,
               0.600036
             ],
             "quaternion_xyzw": [
@@ -974,7 +1006,7 @@
           "properties": {
             "position": [
               0.28,
-              0.16500000000000006,
+              0.065,
               0.6
             ],
             "quaternion_xyzw": [

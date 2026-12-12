@@ -1,9 +1,21 @@
 {
   "scene_schema_version": 1,
-  "scene_version": 3,
+  "scene_version": 5,
   "scene_id": 7,
   "scene_name": "ur5_table_push_pull",
   "scene_name_Chinese": "拉抽屉",
+  "scene_name_zh-CN": "拉抽屉",
+  "scene_name_en-US": "Drawer Pulling",
+  "scene_config": {
+    "arm_count": 1,
+    "arms": [
+      {
+        "arm_name": "arm1",
+        "object_id_in_scene": 2,
+        "arm_in_robot": "arm1"
+      }
+    ]
+  },
   "objects": [
     {
       "object_id_in_scene": 0,
@@ -96,7 +108,7 @@
               1.0
             ],
             "scale": [
-              1,
+              0.8,
               1,
               1
             ],
@@ -118,7 +130,9 @@
           "component_type": "RobotDriver",
           "properties": {
             "role": "passive",
-            "joint_sequence": [],
+            "joint_sequence": {
+              "model": []
+            },
             "joint_limits": {}
           }
         },
@@ -196,14 +210,23 @@
         {
           "component_type": "RobotDriver",
           "properties": {
-            "joint_sequence": [
-              "shoulder_pan_joint",
-              "shoulder_lift_joint",
-              "elbow_joint",
-              "wrist_1_joint",
-              "wrist_2_joint",
-              "wrist_3_joint"
-            ],
+            "arm_count": 1,
+            "gripper_count": 0,
+            "joint_sequence": {
+              "arms": {
+                "arm1": [
+                  "shoulder_pan_joint",
+                  "shoulder_lift_joint",
+                  "elbow_joint",
+                  "wrist_1_joint",
+                  "wrist_2_joint",
+                  "wrist_3_joint"
+                ]
+              },
+              "mobile_base": [],
+              "lift": [],
+              "grippers": {}
+            },
             "joint_limits": {
               "shoulder_pan_joint": [
                 -6.28319,
@@ -301,9 +324,18 @@
         {
           "component_type": "RobotDriver",
           "properties": {
-            "joint_sequence": [
-              "robotiq_2f85_right_driver_joint"
-            ],
+            "arm_count": 0,
+            "gripper_count": 1,
+            "joint_sequence": {
+              "arms": {},
+              "mobile_base": [],
+              "lift": [],
+              "grippers": {
+                "arm1": [
+                  "robotiq_2f85_right_driver_joint"
+                ]
+              }
+            },
             "available_connect_joints": [
               "robotiq_2f85_base_joint"
             ],
@@ -381,13 +413,13 @@
           "properties": {
             "position": [
               0,
-              -0.045,
-              0.03
+              -0.05,
+              0.045
             ],
             "quaternion_xyzw": [
               0.0,
-              0.0,
-              1.0,
+              0.1736,
+              0.9848,
               0.0
             ],
             "scale": [
@@ -595,8 +627,8 @@
           "component_type": "Transform",
           "properties": {
             "position": [
-              0.4112674848152,
-              0.1096238475553386,
+              0.299164941276,
+              0.109623847555,
               0.6
             ],
             "quaternion_xyzw": [
@@ -628,9 +660,11 @@
           "component_type": "RobotDriver",
           "properties": {
             "role": "passive",
-            "joint_sequence": [
-              "door_joint"
-            ],
+            "joint_sequence": {
+              "model": [
+                "door_joint"
+              ]
+            },
             "joint_limits": {
               "door_joint": [
                 -1.57079633,
@@ -673,8 +707,8 @@
           "component_type": "Transform",
           "properties": {
             "position": [
-              -0.455634513699225,
-              0.11776118972585677,
+              -0.332315400993,
+              0.117761189726,
               0.600002944
             ],
             "quaternion_xyzw": [
@@ -706,10 +740,12 @@
           "component_type": "RobotDriver",
           "properties": {
             "role": "passive",
-            "joint_sequence": [
-              "Nightstand0017_drawer01",
-              "Nightstand0017_drawer02"
-            ],
+            "joint_sequence": {
+              "model": [
+                "Nightstand0017_drawer01",
+                "Nightstand0017_drawer02"
+              ]
+            },
             "joint_limits": {
               "Nightstand0017_drawer01": [
                 -0.0,
@@ -807,69 +843,6 @@
               ]
             },
             "restitution": 0.05
-          }
-        }
-      ]
-    },
-    {
-      "object_id_in_scene": 11,
-      "object_name_in_scene": "ToyPanda",
-      "components": [
-        {
-          "component_type": "Transform",
-          "properties": {
-            "position": [
-              -0.25,
-              -0.15,
-              0.6
-            ],
-            "quaternion_xyzw": [
-              0.0,
-              0.0,
-              0.7071,
-              0.7071
-            ],
-            "scale": [
-              1,
-              1,
-              1
-            ],
-            "parent": null
-          }
-        },
-        {
-          "component_type": "MetadataRef",
-          "properties": {
-            "path": "$LIBRARY_SERVER/22",
-            "type": "model"
-          }
-        },
-        {
-          "component_type": "MeshRenderer",
-          "properties": {}
-        },
-        {
-          "component_type": "Semantic",
-          "properties": {
-            "semantic_name": "ToyPanda",
-            "category": "graspable",
-            "support": 1
-          }
-        },
-        {
-          "component_type": "PhysicalProperties",
-          "properties": {
-            "is_static": false,
-            "mass_kg": 0.03,
-            "friction": {
-              "format": "[sliding, torsional, rolling]",
-              "values": [
-                0.65,
-                0.006,
-                0.0006
-              ]
-            },
-            "restitution": 0.18
           }
         }
       ]

@@ -1,0 +1,85 @@
+{
+  "schema_version": "2.0",
+  "request_id": "dual-arm-pour-bottle-into-mug-010",
+  "scene_id": 6,
+  "scene_version": 10,
+  "scene_file": "piper_table_twist.json",
+  "commands": [
+    {
+      "command_id": "1",
+      "skill_name": "PickUp",
+      "arm": "arm1",
+      "parameters": {
+        "target": 15,
+        "hold_force": 25.0,
+        "distance": 0.04,
+        "close_speed": 0.25
+      },
+      "depends_on": []
+    },
+    {
+      "command_id": "2",
+      "skill_name": "PickUp",
+      "arm": "arm2",
+      "parameters": {
+        "target": 10,
+        "hold_force": 25.0,
+        "distance": 0.04,
+        "close_speed": 0.25
+      },
+      "depends_on": []
+    },
+    {
+      "command_id": "3",
+      "skill_name": "Pour",
+      "parameters": {
+        "source": 10,
+        "target": 15,
+        "pour_speed_deg_s": 25,
+        "pour_hold_time_s": 2.0
+      },
+      "pouring_arm": "arm2",
+      "receiving_arm": "arm1",
+      "depends_on": [
+        "1",
+        "2"
+      ]
+    },
+    {
+      "command_id": "4",
+      "skill_name": "PlaceOn",
+      "arm": "arm1",
+      "parameters": {
+        "target": 15,
+        "return_to_pickup": "1"
+      },
+      "depends_on": [
+        "3"
+      ]
+    },
+    {
+      "command_id": "5",
+      "skill_name": "PlaceOn",
+      "arm": "arm2",
+      "parameters": {
+        "target": 10,
+        "return_to_pickup": "2"
+      },
+      "depends_on": [
+        "3"
+      ]
+    },
+    {
+      "command_id": "6",
+      "skill_name": "move_to",
+      "parameters": {
+        "target": "home"
+      },
+      "arm": "both",
+      "depends_on": [
+        "4",
+        "5"
+      ]
+    }
+  ]
+}

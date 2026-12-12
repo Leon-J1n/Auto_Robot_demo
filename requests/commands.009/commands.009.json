@@ -1,0 +1,31 @@
+{
+  "schema_version": "2.0",
+  "request_id": "dual-arm-pick-screwdriver-apple-009",
+  "scene_id": 5,
+  "scene_version": 5,
+  "scene_file": "cobotmagic_table_grasp.json",
+  "commands": [
+    {
+      "command_id": "1",
+      "skill_name": "PickUp",
+      "parameters": {
+        "target": 11,
+        "hold_force": 25.0,
+        "distance": 0.04
+      },
+      "arm": "arm1",
+      "depends_on": []
+    },
+    {
+      "command_id": "2",
+      "skill_name": "PickUp",
+      "parameters": {
+        "target": 7,
+        "hold_force": 25.0,
+        "distance": 0.04
+      },
+      "arm": "arm2",
+      "depends_on": []
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "schema_version": "2.0",
+  "request_id": "open-close-cabinet-008",
+  "scene_id": 4,
+  "scene_version": 4,
+  "scene_file": "ur5_table_cabinet.json",
+  "commands": [
+    {
+      "command_id": "1",
+      "skill_name": "Open",
+      "parameters": {
+        "target": 9,
+        "link": "cabinet0132_door01",
+        "hold_force": 10.0,
+        "angle_deg": 80
+      },
+      "arm": "arm1",
+      "depends_on": []
+    },
+    {
+      "command_id": "2",
+      "skill_name": "Close",
+      "parameters": {
+        "target": 9,
+        "link": "cabinet0132_door01",
+        "hold_force": 10.0,
+        "angle_deg": -80
+      },
+      "arm": "arm1",
+      "depends_on": []
+    },
+    {
+      "command_id": "3",
+      "skill_name": "move_to",
+      "parameters": {
+        "target": "home",
+        "planning_method": "joint"
+      },
+      "arm": "arm1",
+      "depends_on": []
+    }
+  ]
+}
