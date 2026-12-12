@@ -6,8 +6,9 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 from demo.interaction.command_converter import _deep_merge
-from demo.interaction.requests import body_name, motion_request, push_pull_request, relative_tool_motion, apply_global_motion_timing
+from demo.interaction.requests import arc_endpoint, body_name, motion_request, push_pull_request, relative_tool_motion, apply_global_motion_timing
 from demo.interaction.closure_validation import execute_checked_grasp
+from execution.runtime.convergence import TrajectoryTimeout
 from skills.atomic_action.motion.common.interaction import execute_grasp_pose_move, planning_failed_without_motion
 
 
@@ -252,6 +253,8 @@ class PullMotionExecutor:
         self.phase=operation
         try:
             okay=self._run()
+        except TrajectoryTimeout as exc:
+            okay = self._fail('EXECUTION_TIMEOUT', str(exc), **exc.details)
         except Exception as exc:
             okay=self._fail('COMMAND_EXECUTION_FAILED',str(exc))
         finally:
@@ -486,10 +489,7 @@ class PullMotionExecutor:
             goal_position = position + np.asarray(params['direction']) * params['distance']
             goal_rotation = rotation
         else:
-            arc_rotation = Rotation.from_rotvec(np.asarray(params['arc_axis']) * params['arc_angle'])
-            center = np.asarray(params['arc_center'])
-            goal_position = center + arc_rotation.apply(position - center)
-            goal_rotation = arc_rotation.as_matrix() @ rotation
+            goal_position, goal_rotation = arc_endpoint(position, rotation, params)
         quaternion = Rotation.from_matrix(goal_rotation).as_quat()
         request['target'] = {
             'type': 'pose', 'frame': 'world',

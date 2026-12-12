@@ -10,10 +10,10 @@ import numpy as np
 from skills.atomic_skill.retreat import prepare_handle_retreat
 from collision.support_motion import released_handle_scene
 from skills.atomic_action.motion.common.interaction import pose_request
-from skills.atomic_action.motion.common.strategies.linear_move.linear_move import LinearMove
+from skills.atomic_action.motion.common.strategies import CircularMove, LinearMove
 from skills.atomic_action.motion.common.utils.validation import validate_move_request
 from demo.interaction.command_converter import _deep_merge
-from demo.interaction.requests import apply_global_motion_timing, body_name, relative_tool_motion
+from demo.interaction.requests import apply_global_motion_timing, arc_endpoint, body_name, hinge_arc_geometry, relative_tool_motion
 from scipy.spatial.transform import Rotation
 from kinematics import IKError
 from execution.config import joint_goal_tolerance
@@ -34,14 +34,17 @@ class Close:
         pick = {'target': target, 'link': params['link']}
         if 'hold_force' in params:
             pick['hold_force'] = params['hold_force']
-        self.motion_parameters = {key: params[key] for key in ('distance', 'direction', 'request') if key in params}
-        if 'distance' not in self.motion_parameters:
-            raise ValueError(f"{type(self).__name__} requires a linear {self.operation} distance")
+        self.motion_parameters = {key: params[key] for key in ('distance', 'direction', 'angle_deg', 'request') if key in params}
+        if ('distance' in params) == ('angle_deg' in params):
+            raise ValueError(f"{type(self).__name__} requires exactly one of distance or angle_deg")
+        approach = {'target': target}
+        if 'angle_deg' in params:
+            approach['link'] = self.motion_parameters['link'] = params['link']
         self.steps = [
             {**command, 'command_id': f"{command['command_id']}.{skill}",
              'skill_name': skill, 'parameters': parameters}
             for skill, parameters in (
-                ('approach', {'target': target}), ('pick', pick),
+                ('approach', approach), ('pick', pick),
                 (self.operation, self.motion_parameters), ('retreat', {'target': target}))
         ]
 
@@ -56,8 +59,12 @@ class Close:
         planner = DirectPlanner(collision_checker=checker, joint_limits=kin.limits)
         rrt = CollisionFreePlanner(collision_checker=checker, joint_limits=kin.limits, kinematics=kin)
         defaults = executor.resources.scene['move_defaults']
-        _, motion = relative_tool_motion(backend, self.motion_parameters, self.operation)
-        local = np.asarray(backend.get_end_effector_pose()['rotation_matrix']).T @ motion['direction']
+        params = self.motion_parameters
+        if 'angle_deg' in params:
+            params = {**params, **hinge_arc_geometry(backend, handle)}
+        stroke_type, motion = relative_tool_motion(backend, params, self.operation)
+        if stroke_type == 'linear':
+            local = np.asarray(backend.get_end_effector_pose()['rotation_matrix']).T @ motion['direction']
 
         candidate_number = 0
         attempt = ''
@@ -79,20 +86,24 @@ class Close:
             else:
                 log(f"{prefix}|done|elapsed={perf_counter()-started:.3f}s")
 
-        def segment(name, start, goal, linear=False, expected_endpoint=None, use_rrt=False):
+        def segment(name, start, goal, path_type='joint', expected_endpoint=None, use_rrt=False):
             pose = kin.forward(start)
             rotation = Rotation.from_matrix(pose['rotation_matrix'])
             context = {'current_joint_state': start, 'current_pose': {
                 **pose, 'quaternion_wxyz': rotation.as_quat()[[3, 0, 1, 2]]}}
             request = _deep_merge(defaults, self.motion_parameters.get('request', {}) if name == self.operation else {})
-            request['motion'] = dict(path_type='linear' if linear else 'joint',
-                                     path_constraint='hard' if linear else 'soft',
+            request['motion'] = dict(path_type=path_type,
+                                     path_constraint='soft' if path_type == 'joint' else 'hard',
                                      phase='approach' if name == 'approach' else 'contact')
-            request['target'] = pose_request(goal) if linear else dict(type='joint', joint_positions=list(goal))
+            request['target'] = dict(type='joint', joint_positions=list(goal)) if path_type == 'joint' else pose_request(goal)
+            if path_type == 'circular':
+                request.setdefault('strategy_params', {}).update(motion)
             request.setdefault('constraints', {})['avoid_collision'] = True
             request = validate_move_request(apply_global_motion_timing(executor.resources, request))
             with stage(f'{name}.geometry'):
-                if linear:
+                if path_type == 'circular':
+                    path = CircularMove(kinematics=kin).build_path_request(request, context)
+                elif path_type == 'linear':
                     path = LinearMove(kinematics=kin, collision_checker=checker).build_path_request(request, context)
                 else:
                     path = dict(path_type='joint', start=start, goal=goal, joint_waypoints=np.vstack([start, goal]))
@@ -118,8 +129,13 @@ class Close:
         invalid_strokes = {}
         clearance = defaults['constraints']['safety_distance']
 
-        def configurations(q, candidate, goal):
-            failures, branches = [], []
+        def pregrasp_candidates(q, candidate, goal, failures):
+            # Test continuity from each pregrasp to the already planned push
+            # start before spending time on the approach trajectory. The full
+            # planner may select a different coarse IK endpoint, so retain
+            # uncertain branches as fallbacks.
+            deferred = []
+            probe_request = {**defaults, 'target': pose_request(goal)}
             for distance in (.08, .07, .06, .05, .04, .03):
                 pre = goal.copy()
                 offset = np.asarray(resolved['control_from_grasp'])[:3, 3]
@@ -137,8 +153,17 @@ class Close:
                     if hit.in_collision:
                         failures.append(dict(phase='approach', reason='pregrasp_collision', contacts=hit.contacts))
                         continue
-                    branches.append((distance, branch, pre_q))
-            return branches, failures
+                    with stage(f'pick.continuity_probe.{distance:.2f}.{branch}'):
+                        try:
+                            probe = cartesian_linear_geometry([pre_q, q], probe_request, kin)
+                            connected = np.max(np.abs(probe[-1] - q)) <= .002
+                        except (IKError, PlanningError):
+                            connected = False
+                    if connected:
+                        yield distance, branch, pre_q
+                    else:
+                        deferred.append((distance, branch, pre_q))
+            yield from deferred
 
         def validate(q, candidate, *, method):
             nonlocal candidate_number, attempt
@@ -150,10 +175,13 @@ class Close:
                 return invalid_strokes[key]
             if key not in strokes:
                 destination = goal.copy()
-                destination[:3, 3] += (goal[:3, :3] @ local) * motion['distance']
+                if stroke_type == 'circular':
+                    destination[:3, 3], destination[:3, :3] = arc_endpoint(goal[:3, 3], goal[:3, :3], motion)
+                else:
+                    destination[:3, 3] += (goal[:3, :3] @ local) * motion['distance']
                 try:
                     with predicted_grasp(checker, handle, q):
-                        strokes[key] = segment(self.operation, q, destination, linear=True)
+                        strokes[key] = segment(self.operation, q, destination, path_type=stroke_type)
                         if getattr(checker, 'sliding_support', None) is not None:
                             profile = dict(checker.support_profile)
                             strokes[key][1]['diagnostics']['sliding_support_profile'] = profile
@@ -166,7 +194,10 @@ class Close:
                 end_q = strokes[key][1]['time_parameterized_waypoints'][-1]
                 try:
                     with stage('retreat.search'), released_handle_scene(checker, handle, q, end_q):
-                        retreat = prepare_handle_retreat(kin, checker, end_q, goal,
+                        retreat_pose = goal.copy()
+                        if stroke_type == 'circular':
+                            retreat_pose[:3, :3] = kin.forward(end_q)['rotation_matrix']
+                        retreat = prepare_handle_retreat(kin, checker, end_q, retreat_pose,
                             np.asarray(resolved['control_from_grasp'])[:3, 3], executor.resources)
                 except (IKError, PlanningError) as exc:
                     invalid_strokes[key] = rejection('retreat', exc)
@@ -178,7 +209,7 @@ class Close:
             def plan_pick(start):
                 with contact_target(backend, handle, self.steps[1]['parameters']['target']):
                     if method == 'linear':
-                        pick = segment('pick', start, goal, linear=True, expected_endpoint=q)
+                        pick = segment('pick', start, goal, path_type='linear', expected_endpoint=q)
                     else:
                         pick = segment('pick', start, q, use_rrt=method == 'rrt')
                     references = np.asarray(pick[1]['time_parameterized_waypoints'])
@@ -193,8 +224,8 @@ class Close:
                     return rejection('pick', exc)
                 return finish({'pick': pick}, approach_skipped=True)
 
-            branches, failures = configurations(q, candidate, goal)
-            for distance, branch, pre_q in branches:
+            failures = []
+            for distance, branch, pre_q in pregrasp_candidates(q, candidate, goal, failures):
                 attempt = f'|distance_m={distance}|branch={branch}|pick_method={method}'
                 pre_key = tuple(pre_q)
                 if pre_key in invalid_approaches:
@@ -235,7 +266,9 @@ class Close:
             request = validate_move_request(live_request)
             context = backend.get_context(request)
             kin, checker = executor.kinematics, executor.checker
-            path = LinearMove(kinematics=kin, collision_checker=checker).build_path_request(request, context)
+            strategy = (CircularMove(kinematics=kin) if request['motion']['path_type'] == 'circular'
+                        else LinearMove(kinematics=kin, collision_checker=checker))
+            path = strategy.build_path_request(request, context)
             planner = DirectPlanner(collision_checker=checker, joint_limits=kin.limits)
             timed = prepare_continuous_trajectory(planner.plan(path, request, context), request,
                 collision_checker=checker, timestep=backend.model.opt.timestep, kinematics=kin)

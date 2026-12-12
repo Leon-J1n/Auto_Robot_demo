@@ -119,6 +119,11 @@ def link_arc_parameters(resources, backend, parameters):
             raise ValueError('The specified link must match the currently held link')
     if held != selected or selected not in backend.object_ids:
         raise ValueError('The specified link must match the currently held link')
+    return dict(parameters, **hinge_arc_geometry(backend, selected))
+
+
+def hinge_arc_geometry(backend, selected):
+    """Read the selected link's current world hinge for planning or execution."""
     body = backend.object_ids[selected]
     model = backend.model
     if model.body_jntnum[body] != 1:
@@ -126,8 +131,14 @@ def link_arc_parameters(resources, backend, parameters):
     joint = int(model.body_jntadr[body])
     if model.jnt_type[joint] != mujoco.mjtJoint.mjJNT_HINGE:
         raise ValueError('Circular push/pull requires a hinge joint on the selected link')
-    return dict(parameters, arc_center=backend.data.xanchor[joint].tolist(),
+    return dict(arc_center=backend.data.xanchor[joint].tolist(),
                 arc_axis=backend.data.xaxis[joint].tolist())
+
+
+def arc_endpoint(position, rotation, motion):
+    turn = Rotation.from_rotvec(np.asarray(motion['arc_axis']) * motion['arc_angle'])
+    center = np.asarray(motion['arc_center'])
+    return center + turn.apply(position - center), turn.as_matrix() @ rotation
 
 
 def _handle_pose(backend, body):
