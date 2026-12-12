@@ -76,12 +76,10 @@ def _world_aabb_z_limits(object_pose, lower, upper):
 def _set_fixed_grasp_height(grasp, estimate, object_pose, bounds):
     bottom, top = _world_aabb_z_limits(object_pose, *bounds)
     height = top - bottom
-    # Include an exactly 30 mm box in the half-height case after frame conversion.
-    depth = .030 if height > .030 + 1e-12 else height / 2
     surface_z = float(grasp[2, 3])
-    grasp[2, 3] = top - depth
+    grasp[2, 3] = bottom + .020 if height <= .050 else top - .030
     estimate.update(grasp_height_source='model_aabb', grasp_aabb_z_limits_m=[bottom, top],
-                    grasp_depth_from_top_m=depth,
+                    grasp_depth_from_top_m=top - grasp[2, 3],
                     grasp_depth_offset_m=surface_z - grasp[2, 3])
 
 

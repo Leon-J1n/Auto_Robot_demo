@@ -30,10 +30,14 @@ class FixedGraspHeightTests(unittest.TestCase):
         return resolver, result, resources, state
 
     def test_heights_and_yaw_variants(self):
-        for height, expected in ((.020, .6), (.030, .6), (.040, .590), (.080, .610)):
+        for height, expected in ((.010, .615), (.020, .610), (.030, .605),
+                                 (.040, .600), (.049, .5955), (.050, .595),
+                                 (.051, .5955), (.080, .610)):
             with self.subTest(height=height):
                 _, result, _, _ = self.resolve([.05, .04, height])
                 self.assertEqual(len(result['candidates']), 2)
+                self.assertAlmostEqual(result['visual_estimate']['grasp_depth_from_top_m'],
+                                       .6 + height / 2 - expected)
                 for candidate in result['candidates']:
                     np.testing.assert_allclose(np.asarray(candidate['world_from_grasp'])[:3, 3],
                                                [.003, -.002, expected])
@@ -55,7 +59,7 @@ class FixedGraspHeightTests(unittest.TestCase):
                 'demo.interaction.wrist_refinement.coarse_point_projection', return_value=[1, 2]):
             refined = resolver.refine_after_approach(choice, resources, state, None, SimpleNamespace())
         self.assertEqual(len(refined['candidates']), 1)
-        np.testing.assert_allclose(np.asarray(refined['selected']['world_from_grasp'])[:3, 3], [.009, .004, .595])
+        np.testing.assert_allclose(np.asarray(refined['selected']['world_from_grasp'])[:3, 3], [.009, .004, .605])
 
     def test_fixed_pose_failure_and_downstream_failure(self):
         resolver, result, _, _ = self.resolve([.05, .04, .04])

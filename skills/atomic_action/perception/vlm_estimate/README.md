@@ -180,8 +180,9 @@ report placement failure causes without describing the fallback. Grasp perceptio
 ## Fixed downward grasp height
 
 The resolver transforms the scaled model AABB corners into the world frame.
-For a world-Z height above 30 mm, the grasp center is 30 mm below the top.
-For heights up to and including 30 mm, it is halfway between the bottom and top.
+For a world-Z height above 50 mm, the grasp center is 30 mm below the top.
+For heights up to and including 50 mm, the grasp center is 20 mm above the bottom.
+For objects thinner than 20 mm, this places the center above the top and gives a negative depth from the top.
 The global and wrist observations supply XY. Available yaw variants, IK branches,
 open-gripper clearance and the contact path are checked at this single height.
 If the grasp pose is infeasible, the console reports “目标抓取位姿不可行。”
