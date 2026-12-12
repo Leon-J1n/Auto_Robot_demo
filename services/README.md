@@ -18,7 +18,7 @@ git clone https://github.com/tianlanqqcom/ObjectLibraryServer.git services/objec
 git clone https://github.com/tianlanqqcom/web-frontend.git services/webeditor
 ```
 
-按上游说明准备依赖与模型资源。上游最新版不保证与当前项目立即兼容；本次验证使用 2026-11-30 提供的 master 压缩包，OLS 标识为 `1.0.8-395d39a`，前端压缩包未提供 commit 标识。
+按上游说明准备依赖与模型资源。上游最新版不保证与当前项目立即兼容；本次验证使用 2026-12-12 提供的 master 压缩包，OLS 标识为 `1.0.8-f56e871`，前端压缩包未提供 commit 标识。
 
 当前本地前端已应用离线补丁，无需重复应用。重新下载与本次相同的前端源码后，可恢复补丁：
 

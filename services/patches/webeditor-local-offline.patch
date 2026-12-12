@@ -9,7 +9,7 @@
  import hashlib
  import hmac
  import ipaddress
-@@ -62,6 +62,33 @@
+@@ -63,6 +63,33 @@
              ipaddress.ip_address(entry) for entry in auth_config.get("trusted_machine_ips", []))
          self.tickets: dict[str, dict] = {}
          self.active_logins: dict[str, tuple[int, str]] = {}
@@ -43,7 +43,7 @@
  
      @staticmethod
      def error(error):
-@@ -69,6 +96,10 @@
+@@ -70,6 +97,10 @@
                                   status=error.status, headers={"Cache-Control": "no-store"})
  
      async def verify(self, token):
@@ -54,7 +54,7 @@
          return await asyncio.to_thread(self.verifier.verify, token)
  
      async def bootstrap(self, request):
-@@ -133,6 +164,8 @@
+@@ -136,6 +167,8 @@
              return self.error(error)
  
      async def authenticate(self, request):
@@ -65,7 +65,7 @@
              peer = ipaddress.ip_address(request.remote)
 --- a/local_gateway.py
 +++ b/local_gateway.py
-@@ -770,7 +770,7 @@
+@@ -831,7 +831,7 @@
              return await handler(request)
          protected = (request.path.startswith("/api/") or request.path in MACHINE_PATHS
                       or request.path.startswith("/tasks/") or request.path in ("/events", "/speech"))
@@ -74,7 +74,7 @@
              return await handler(request)
          try:
              await self.auth.authenticate(request)
-@@ -3958,6 +3958,7 @@
+@@ -4078,6 +4078,7 @@
      app.middlewares.append(gateway.auth_middleware)
      app.middlewares.append(gateway.profile_middleware)
      if gateway.auth_enabled:
@@ -84,19 +84,18 @@
          app.router.add_get("/api/auth/session", gateway.auth.session)
 --- a/launch_gateway.py
 +++ b/launch_gateway.py
-@@ -28,7 +28,11 @@
+@@ -30,7 +30,10 @@
      args, gateway_args = parser.parse_known_args(argv)
      source = Path(args.config)
      config = json.loads(source.read_text(encoding="utf-8")) if source.exists() else {}
--    config["library_server_url"] = f"http://{current_ipv4()}:8000"
+-    if args.bind_ip is not None:
 +    if config.get("auth", {}).get("local_offline") is True:
 +        config.setdefault("gateway", {})["host"] = "127.0.0.1"
-+        config["library_server_url"] = "http://127.0.0.1:8000"
-+    else:
-+        config["library_server_url"] = f"http://{current_ipv4()}:8000"
-     print(f"Object library: {config['library_server_url']}", flush=True)
-     # Close before Python opens it again: Windows locks an open NamedTemporaryFile.
-     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix="web-gateway-",
++        host = "127.0.0.1"
++    elif args.bind_ip is not None:
+         address = ipaddress.ip_address(args.bind_ip)
+         host = f"[{address}]" if address.version == 6 else str(address)
+     else:
 --- a/config/constant_config.json
 +++ b/config/constant_config.json
 @@ -1,6 +1,6 @@
@@ -107,7 +106,7 @@
      "port": 8099
    },
    "library_server_url": "http://127.0.0.1:8000",
-@@ -32,6 +32,9 @@
+@@ -40,6 +40,9 @@
      "xauth_expected_key_id": "",
      "token_cache_max_seconds": 600,
      "token_cache_max_entries": 4096,
@@ -149,7 +148,7 @@
 +    headers.delete("Authorization");
 +  } else headers.set("Authorization", `Bearer ${session.token}`);
    if (gateway) headers.set("X-WebEditor-Browser-ID", persistentBrowserID(localStorage, () => generateBrowserID(crypto)));
-   const response = await fetch(url, { ...init, headers, cache: "no-cache", redirect: "error" });
+   const response = await fetch(url, { ...init, headers, cache: init?.cache ?? "no-cache", redirect: "error" });
    if (!sameCredentials(session)) throw new AuthenticationRequired();
 --- a/editor/src/bootstrap.ts
 +++ b/editor/src/bootstrap.ts
@@ -181,7 +180,7 @@
    if (localStorage.getItem(AUTH_STORAGE_KEY) !== serialized) localStorage.setItem(AUTH_STORAGE_KEY, serialized);
 --- a/editor/src/auth.test.ts
 +++ b/editor/src/auth.test.ts
-@@ -169,3 +169,14 @@
+@@ -180,3 +180,14 @@
    expect(second).not.toBe(first);
    await expect(encryptPassword("password", { ...bootstrap, password_encryption: { ...bootstrap.password_encryption, key_id: "bad" } })).rejects.toThrow("指纹");
  });
