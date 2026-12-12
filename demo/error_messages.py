@@ -422,3 +422,177 @@ def describe_error(error, fallback):
         # Preserve a useful original cause for unknown errors, without dumping a report.
         return cause if len(cause) <= 240 else cause[:237] + '…'
     return fallback + '；上游未提供具体失败原因'
+
+
+# User-facing text is shared with the web bridge. Reports retain the original
+# code, exception, contacts and distances for diagnosis.
+_PUBLIC_MESSAGES = {
+    'DIRECTION_UNRESOLVED': '机器人无法确定要往哪个方向移动。',
+    'SEMANTIC_DIRECTION_AMBIGUOUS': '移动方向有几种理解，请说明是往哪一边。',
+    'AABB_FACE_AMBIGUOUS': '机器人无法确定要操作物体的哪一面。',
+    'FRAME_TRANSFORM_FAILED': '机器人没能把目标的位置对应到当前场景里。',
+    'SINGULARITY_RISK': '机械臂在这个姿势下很难平稳移动，需要换个角度。',
+    'EXECUTION_FAILED': '机械臂没能完成要求的动作。',
+    'TARGET_NOT_REACHED': '机械臂没能到达要求的位置。',
+    'POSE_VERIFICATION_FAILED': '动作结束时，物体或机械臂的位置和要求的位置对不上。',
+    'INVALID_REQUEST': '这一步的操作要求不完整，机器人无法执行。',
+    'NOT_IMPLEMENTED': '机器人暂时还不会做这个动作。',
+    'UNKNOWN_STRATEGY': '机器人暂时还不会按这种方式移动。',
+    'SCENE_CHANGED': '场景已经变化，需要根据现在的位置重新规划。',
+    'CONTROLLER_NOT_READY': '机器人还没准备好，请稍后再试。',
+    'OBJECT_NOT_HELD': '夹爪里没有抓稳物体，无法继续这一步。',
+    'PUT_TARGET_IS_HELD_OBJECT': '手里拿的物体和要放到的位置是同一个，请换一个放置目标。',
+    'RETREAT_REFERENCE_MISSING': '机器人无法确定该从哪里退开。',
+    'GLOBAL_PERCEPTION_HOME_FAILED': '机械臂没能回到观察场景的位置，无法开始这次任务。',
+    'TARGET_DESCRIPTION_AMBIGUOUS': '有多个物体符合描述，请说明要操作哪一个。',
+    'INSTANCE_AMBIGUOUS': '有多个物体符合描述，请说明要操作哪一个。',
+    'MODEL_NOT_FOUND': '找不到这个物体的模型，机器人无法确认它的形状。',
+    'TARGET_NOT_FOUND': '机器人没找到目标物体，请确认它在镜头里。',
+    'HANDLE_POSE_ESTIMATION_FAILED': '机器人没看清把手的位置和朝向。',
+    'GRASP_LOCALIZATION_FAILED': '机器人没看清应该从哪里抓住物体。',
+    'PLACEMENT_PERCEPTION_FAILED': '机器人没看清可以把物体放在哪里。',
+    'PLACEMENT_REGION_UNOBSERVED': '镜头看不到指定的放置区域，请移开遮挡物或换个观察角度。',
+    'DEPTH_UNAVAILABLE': '相机没测到目标的距离，机器人无法确定它的位置。',
+    'SENSOR_DATA_UNAVAILABLE': '机器人没有收到观察场景所需的相机数据。',
+    'VLM_DEPTH_INVALID': '相机测到的距离无法用来定位这个物体。',
+    'VLM_REQUEST_FAILED': '识别物体的服务没有正常响应，请稍后再试。',
+    'VLM_REQUEST_TIMEOUT': '等待识别物体的时间太久了，请稍后再试。',
+    'VLM_RESPONSE_FAILED': '机器人没能从识别结果中确定目标。',
+    'REFERENCE_INVALID': '机器人找不到指令中用作参照的物体或位置。',
+    'PLACEMENT_HEIGHT_SEARCH_FAILED': '试了几个高度，都没找到能安全放下物体的位置。',
+    'PLACEMENT_POSE_INFEASIBLE': '机械臂没法从这个位置安全地放下物体。',
+    'GRASP_DEPTH_SEARCH_FAILED': '试了几个抓取深度，都没找到能安全抓住物体的位置。',
+    'GRASP_BELOW_TABLE_FLOOR': '夹爪伸到抓取位置时会离桌面太近。',
+    'NO_VALID_APPROACH': '机械臂没找到能安全靠近目标的路线。',
+    'PREPOINT_COLLISION': '机械臂靠近目标时没有足够的活动空间。',
+    'CONTACT_PATH_COLLISION': '从目标旁边伸过去时，机械臂没有足够的活动空间。',
+    'CONTACT_PATH_UNREACHABLE': '机械臂能靠近目标，但没找到能一路伸到接触位置的姿势。',
+    'CONTACT_PATH_PLANNING_FAILED': '机械臂没找到能安全接触目标的路线。',
+    'GRASP_OPENING_COLLISION': '夹爪张开时空间不够，可能碰到周围物体。',
+    'GRASP_CLOSURE_COLLISION': '夹爪合拢时空间不够，可能碰到周围物体。',
+    'GRASP_CLOSURE_INFEASIBLE': '夹爪没找到能安全合拢并抓稳物体的位置。',
+    'GRASP_FAILED': '夹爪没能稳稳抓住物体。',
+    'GRASP_NOT_CONFIRMED': '夹爪合上了，但机器人没能确认已经抓稳物体。',
+    'CONTACT_LOST': '夹爪与物体失去了接触，无法继续这个动作。',
+    'CONTACT_NOT_ESTABLISHED': '夹爪没能接触到目标，无法继续这个动作。',
+    'PAYLOAD_NOT_FOUND': '物体离开了夹爪，机器人重新寻找后仍没找到它。',
+    'PAYLOAD_REGRASP_FAILED': '物体离开了夹爪，机器人再次尝试也没能抓稳。',
+    'GRIPPER_OPENING_TIMEOUT': '夹爪没能在规定时间内张开。',
+    'RELEASE_FAILED': '夹爪没能顺利放开物体。',
+    'TARGET_POSE_COLLISION': '机械臂在目标位置没有足够的活动空间。',
+    'COLLISION_DETECTED': '这条路线没有足够的空间让机械臂安全通过。',
+    'CLEARANCE_INSUFFICIENT': '机械臂离周围物体太近，无法安全通过。',
+    'PATH_CONSTRAINT_INFEASIBLE': '机械臂没找到能沿指定路线连续移动的姿势。',
+    'CUROBO_FAILED': '机械臂没找到从当前位置安全到达目标的路线。',
+    'CUROBO_TIMEOUT': '机器人在规定时间内没找到能安全到达目标的路线。',
+    'PLANNING_TIMEOUT': '机器人在规定时间内没找到合适的路线。',
+    'CUROBO_WORKER_EXITED': '负责计算机械臂路线的服务中途停止了，请稍后再试。',
+    'CUROBO_CUDA_FATAL': '负责计算机械臂路线的服务出了故障，请检查服务状态。',
+    'CUROBO_SCENE_SYNC_MISS': '机器人还没拿到最新的场景，无法计算路线。',
+    'TRAJECTORY_INVALID': '算出的动作无法安全执行。',
+    'EXECUTION_TIMEOUT': '机械臂没能在规定时间内到达目标位置。',
+    'ACTUATOR_TRACKING_FAILED': '机械臂没能跟上预定动作。',
+    'STOPPED_BY_SAFETY': '机器人检测到动作有风险，已经停下。',
+    'FORCE_LIMIT': '机器人检测到用力过大，已经停下。',
+    'TRAVEL_LIMIT': '要求移动的距离或角度超过了这个部件的活动范围。',
+    'JOINT_LIMIT': '要移动的部件已经到了活动范围的边界。',
+    'DOOR_TARGET_NOT_REACHED': '门没能转到要求的角度。',
+    'DRAWER_TARGET_NOT_REACHED': '抽屉没能移到要求的位置。',
+    'PUSH_PULL_TIMEOUT': '机器人没能在规定时间内完成推拉动作。',
+    'PUSH_PULL_EXECUTION_ERROR': '机器人没能完成推拉动作。',
+    'POUR_OUTLET_DRIFT': '倾倒时容器口偏离了目标位置。',
+    'POUR_OPENING_NOT_DOWN': '容器口没能转到可以倒出东西的角度。',
+    'POUR_MOTION_FAILED': '机器人没找到能顺利倾倒的动作。',
+    'POUR_EXECUTION_FAILED': '机器人没能完成倾倒动作。',
+    'INVALID_ARC_DEFINITION': '机器人无法确定这一步要沿哪条弧线移动。',
+}
+
+_PUBLIC_CATEGORY = {
+    '请求与状态检查': '机器人没能完成这一步。',
+    '观测与感知': '机器人没看清目标的位置或朝向。',
+    'VLM 交互': '机器人没能从相机画面中识别出目标。',
+    '目标解析': '机器人没能确定要移动到的位置或朝向。',
+    '目标可行性': '机械臂没找到能安全到达目标的姿势。',
+    '路径规划': '机械臂没找到从当前位置安全到达目标的路线。',
+    '运动执行': '机械臂没能完成要求的动作。',
+    '结果验证': '机器人无法确认这一步已经完成。',
+}
+
+
+def _grasp_preview_message(error):
+    reasons = []
+    for item in _rejections(error):
+        reason = str(item.get('reason') or '').lower()
+        phase = item.get('phase')
+        if reason in {'goal_collision', 'grasp_geometry_collision'} or (
+                item.get('status') == 'rejected' and item.get('contacts')):
+            contacts = list(_contacts(item))
+            table = [c for c in contacts if any(
+                str(c.get(key, '')).lower().split('__')[0] in {'worktable', 'work_table', 'table'}
+                for key in ('geom1', 'geom2', 'body1', 'body2'))]
+            if any(_number(c.get('distance')) and c['distance'] < 0 for c in table):
+                text = '有的抓法会让机械臂碰到工作台'
+            elif table:
+                text = '有的抓法会让机械臂离工作台太近'
+            elif any(c.get('self_collision') for c in contacts):
+                text = '有的抓法会让机械臂自己的部件靠得太近'
+            else:
+                text = '有的抓法没有足够的活动空间'
+        elif phase in ('pull', 'push') and ('no valid solution' in reason or 'ik' in reason):
+            action = '拉动' if phase == 'pull' else '推动'
+            text = f'有的姿势能对准把手，但要继续{action}时，机械臂没法跟着把手移动'
+        elif phase == 'retreat':
+            text = '机器人没找到松开把手后能安全退开的路线'
+        elif phase in ('pull', 'push'):
+            action = '拉动' if phase == 'pull' else '推动'
+            text = f'机器人没找到抓住把手后能安全{action}它的路线'
+        elif reason == 'grasp_below_table_floor':
+            text = '夹爪伸到抓取位置时离桌面太近'
+        else:
+            continue
+        if text not in reasons:
+            reasons.append(text)
+    return '。'.join(reasons) + '。' if reasons else '机器人没找到能安全完成这个动作的抓法。'
+
+
+def frontend_error(payload):
+    """Render a control failure without exposing codes, simulator names or raw logs."""
+    error = payload if isinstance(payload, dict) else {}
+    code = str(error.get('error_code') or '').upper()
+    stage = str(error.get('failed_stage') or error.get('stage') or '')
+    raw = str(error.get('error_message') or error.get('message') or '').lower()
+    if code == 'GRASP_PRECHECK_FAILED':
+        return _grasp_preview_message(error)
+    evidence = error.get('evidence')
+    if code == 'GRASP_FAILED' and (stage == 'post_command_verification' or
+                                   isinstance(evidence, dict) and evidence.get('contact_lost')):
+        return '夹爪没能一直抓稳物体，机器人无法确认物体还在手里。'
+    if code in {'EXECUTION_FAILED', 'EXECUTION_TIMEOUT'} and (
+            'goal_not_converged' in raw or 'timed out' in raw):
+        return '机械臂没能在规定时间内到达目标位置。'
+    if code in {'ROBOT_JOINT_LIMIT', 'JOINT_LIMIT_VIOLATION'}:
+        return '要做这个动作，机械臂的关节需要转过允许的角度。'
+    if code == 'PATH_CONSTRAINT_INFEASIBLE' and any(_contacts(error)):
+        return '沿指定路线移动时空间不够，机械臂无法安全通过。'
+    if code in _PUBLIC_MESSAGES:
+        return _PUBLIC_MESSAGES[code]
+    if not code:
+        if raw.startswith(('initial state collides', 'initial assembled robot collides', 'start state is in collision')):
+            return '机械臂在起始位置就和周围物体或自身部件靠得太近，无法安全开始移动。'
+        if 'api_key is missing' in raw and 'vlm' in raw:
+            return '相机画面识别服务还没配好，暂时无法确认目标位置。'
+        if 'shared global observation failed' in raw or '起始全局感知未完成' in raw:
+            return '开始动作前，机器人没看清这次任务需要操作的位置。'
+        if 'cuda out of memory' in raw:
+            return '计算路线时显存不足，机器人无法继续。'
+        if 'gripper contact' in raw or 'is not holding' in raw:
+            return '机器人没能确认夹爪已经抓稳物体。'
+        if 'shared pour outlet drifted' in raw or 'missed rendezvous' in raw:
+            return '两只机械臂没能把容器口和接收位置对准。'
+        if 'arm worker exited' in raw:
+            return '一只机械臂中断了任务，两只机械臂无法继续配合。'
+        if stage == 'validation':
+            return '机器人无法按这次提供的场景和动作要求开始任务。'
+        if stage.endswith('initialization') or stage == 'curobo_startup_warmup':
+            return '机器人没能准备好这次任务所需的场景或运动服务。'
+    return _PUBLIC_CATEGORY[error_category(error, stage=stage)]
