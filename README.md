@@ -45,6 +45,7 @@ CUDA 版本按显卡和驱动二选一，两个入口都会自动加载共享依
 | `sensors/` | 与具体后端无关的传感器接口和数据结构，例如统一的 RGB-D 相机帧。 |
 | `services/` | 独立服务模块，目前主要包含对象库服务、场景索引和服务启动入口。 |
 | `skills/atomic_action/` | 底层动作，包括运动、抓取、释放和感知。 |
+| [点云位姿估计接口](skills/atomic_action/perception/pts_estimate/README.md) | MuJoCo 观测读取、坐标变换、位姿校验，以及分割、点云生成和抓放预测的协作接口。 |
 | `skills/atomic_skill/` | 子任务技能，包括 approach、pick、put 等命令及其执行器。 |
 | `skills/task_skill/` | 组合任务技能，包括 PickUp、PlaceOn、PickAndPlace、Open 和 Close。 |
 | `tools/` | 独立验证、诊断、基准和 CuRobo 测试工具。 |

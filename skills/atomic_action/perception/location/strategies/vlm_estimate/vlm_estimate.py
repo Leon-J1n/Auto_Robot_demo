@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from skills.atomic_action.perception import get_frame
 from skills.atomic_action.perception.vlm_estimate import VLMPointEstimator
 
 
@@ -26,7 +27,7 @@ class VLMEstimate:
         description = params.get("target_description") or target.get("object") or target.get("category")
         if not description:
             raise ValueError("VLM Estimate requires target.object, target.category or strategy_params.target_description.")
-        frame = runtime.get_camera_frame(str(params.get("camera_id", "global")))
+        frame = get_frame(runtime, params.get("camera_id", "global"))
         point = self.estimator.estimate_frame(
             frame, point_type=point_type, target=str(description),
             instruction=target.get("instruction"),

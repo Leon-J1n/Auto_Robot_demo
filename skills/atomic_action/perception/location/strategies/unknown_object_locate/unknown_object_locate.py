@@ -5,6 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping
 
+from skills.atomic_action.perception import get_frame
+from sensors.camera import save_camera_frame
+
 
 class UnknownObjectLocate:
     """Generate localization candidates using open-vocabulary grounding and 3D projection."""
@@ -31,8 +34,8 @@ class UnknownObjectLocate:
             raise RuntimeError("Unknown Object Locate requires a camera runtime.")
 
         params = dict(request.get("strategy_params", {}))
-        camera_id = str(params.get("camera_id", "global"))
-        frame = runtime.get_camera_frame(camera_id)
+        camera_id = params.get("camera_id", "global")
+        frame = get_frame(runtime, camera_id)
         saved_files = {}
         save_dir = params.get("save_dir")
         if save_dir:
@@ -47,8 +50,8 @@ class UnknownObjectLocate:
                 save_dir = project_root / save_dir
             saved_files = {
                 key: str(value)
-                for key, value in runtime.save_camera_frame(
-                    camera_id, save_dir, prefix=params.get("file_prefix")
+                for key, value in save_camera_frame(
+                    frame, save_dir, prefix=params.get("file_prefix")
                 ).items()
             }
 

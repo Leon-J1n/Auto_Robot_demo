@@ -442,6 +442,8 @@ def run_dual(task, scene, output, *, viewer, **options):
     runtime = output / 'runtime'
     workers = CandidateWorkers()
     report = dict(request_id=task['request_id'], success=False, execution_started=False, steps=[])
+    if options.get('pts_estimate'):
+        report['pose_estimator'] = 'pts_estimate'
     view = None
     try:
         bindings = sorted(scene['scene_config']['arms'], key=lambda b: b['arm_name'])
@@ -502,7 +504,8 @@ def run_dual(task, scene, output, *, viewer, **options):
                         'commands': [{**c, 'arm': 'arm1', 'depends_on': []} for c in grouped[i]]}
             arm_scene = _arm_view(scene, binding, bindings[1-i]['object_id_in_scene'])
             arm_scene['scene_config']['face_peer_on_pick'] = sorted(peer_facing_grasps[i])
-            workers.start(_candidate, (paths[i], arm_task, arm_scene, options, pose_exports[i]), candidate_initializer)
+            worker_options = dict(options, scene_arm=binding['arm_name']) if options.get('pts_estimate') else options
+            workers.start(_candidate, (paths[i], arm_task, arm_scene, worker_options, pose_exports[i]), candidate_initializer)
         channels = workers.channels
         initial = [workers.receive(i) for i in range(len(bindings))]
         shared_xml = output / 'runtime/dual.mjcf.xml'

@@ -528,7 +528,7 @@ def _default_gpu_mode(explicit):
 def run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
         output_dir=None, viewer=False, collision_probe=False,
         object_library_url=None, start_object_library=False, show_collision_geometry=False,
-        collision_model=None, gpu=None):
+        collision_model=None, gpu=None, pts_estimate=False):
     if collision_model not in (None, 'proxy', 'precise'):
         raise ValueError('collision_model_invalid')
     output = output_dir if output_dir is not None else _default_output_dir(command_file)
@@ -539,7 +539,8 @@ def run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
         return _run(command_file, catalog=catalog, scene_file=scene_file, backend_name=backend_name,
                     output_dir=output, viewer=viewer, collision_probe=collision_probe,
                     object_library_url=object_library_url, start_object_library=start_object_library,
-                    show_collision_geometry=show_collision_geometry, collision_model=collision_model, gpu=gpu)
+                    show_collision_geometry=show_collision_geometry, collision_model=collision_model, gpu=gpu,
+                    pts_estimate=pts_estimate)
 
 
 def _scene_coordinator(scene_path, catalog):
@@ -559,7 +560,7 @@ def _scene_coordinator(scene_path, catalog):
 def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
          output_dir=None, viewer=False, collision_probe=False,
          object_library_url=None, start_object_library=False, show_collision_geometry=False,
-         collision_model=None, gpu=None, step_recorder=None):
+         collision_model=None, gpu=None, step_recorder=None, pts_estimate=False, scene_arm='arm1'):
     from libraries.eaik import load_urdf
     from collision import SimPlatformFCLCollisionChecker
     from planning.trajectory.time_parameterization import prepare_continuous_trajectory
@@ -594,6 +595,8 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
               'execution_started': False,
               'collision_policy': 'planning_only', 'planning_backend': 'gpu' if gpu else 'cpu', 'timing_s': {}}
     timing = report['timing_s']
+    if pts_estimate:
+        report['pose_estimator'] = 'pts_estimate'
     if scene_file is None:
         scene_file = task.get('scene_file')
     if scene_file:
@@ -620,7 +623,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             return run_dual(task, authored, output, catalog=catalog, backend_name=backend_name,
                             viewer=viewer or show_collision_geometry, collision_probe=collision_probe,
                             object_library_url=object_library_url, start_object_library=start_object_library,
-                            collision_model=collision_model, gpu=gpu)
+                            collision_model=collision_model, gpu=gpu, pts_estimate=pts_estimate)
     try:
         resources = coordinator.resolve({**task, 'commands': commands}, backend_name)
         if collision_model is not None:
@@ -706,6 +709,14 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                 if not any(str(item['target_id']) == str(target) and item['point_type'] == 'grasp'
                            for item in visual_estimates):
                     visual_estimates.append({'target_id': target, 'point_type': 'grasp', 'camera_id': 'global'})
+        if visual_estimates and backend_name != 'mujoco':
+            raise ValueError('Visual estimates require the MuJoCo backend')
+        if pts_estimate and visual_estimates:
+            stage = 'pts_estimate_initialization'
+            from skills.atomic_action.perception.pts_estimate.predictor import create_predictor
+            predictor = create_predictor()
+            if not callable(predictor):
+                raise TypeError('create_predictor() must return a callable pose predictor')
         if object_commands:
             stage = 'object_library_initialization'
             config = resources.scene.get('object_library', {})
@@ -758,9 +769,15 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
         # the absence of completed commands (settling/gripper startup included).
         report['execution_started'] = True
         if visual_estimates:
-            if backend_name != 'mujoco':
-                raise ValueError('Visual estimates require the MuJoCo backend')
             backend.load(resources, output / 'runtime' / backend_name, camera_scene_json=resources.scene_file)
+        else:
+            backend.load(resources, output / 'runtime' / backend_name)
+        if visual_estimates and pts_estimate:
+            from demo.interaction.pts_grasp import PointCloudGraspResolver
+            resolver = PointCloudGraspResolver(
+                client, blackboard, backend, commands=commands, predictor=predictor, arm=scene_arm)
+            report['pts_estimates'] = resolver.estimates
+        elif visual_estimates:
             from demo.interaction.vlm_grasp import VLMGraspResolver
             resolver = VLMGraspResolver(
                 client, blackboard, backend,
@@ -782,10 +799,9 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                     if resolver.handle_links.setdefault(key, params['link']) != params['link']:
                         raise ValueError('Approach and pick specify different handle links')
             report['grasp_localization_attempts'] = resolver.grasp_attempts
-        else:
-            backend.load(resources, output / 'runtime' / backend_name)
         if step_recorder is not None:
-            step_recorder.initialized(backend, resolver is not None)
+            # Only the VLM path uses the dual-arm shared batch observation.
+            step_recorder.initialized(backend, resolver is not None and not pts_estimate)
         if backend_name == 'mujoco':
             from demo.codegen.trace import ActionLog, PhysicsTrace
             if step_recorder is None:
@@ -931,7 +947,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             timing['gpu_warmup'] = perf_counter() - warmup_started
             print(f"timing|curobo_startup_warmup={timing['gpu_warmup']:.3f}s", flush=True)
 
-        if callable(prime_perception):
+        if resolver is not None:
             # A global camera observation is deliberately taken from the
             # configured home posture.  This is a real, collision-checked
             # motion, not a state mutation: if it cannot be planned or
@@ -985,6 +1001,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             report.pop('active_command_id', None)
             report.pop('active_substep', None)
             startup_frames.append(backend.get_state())
+        if callable(prime_perception):
             resolver.operation_ids = infer_operation_ids(commands)
             report['global_perception'] = (step_recorder.observe(resolver, commands) if step_recorder is not None
                                            else _run_global_perception(resolver, commands, resources))
@@ -1417,7 +1434,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                 export_run(output, report, task, resources.scene_file, backend.action_log.trace,
                            backend.model, backend.data, backend.scene_path,
                            cameras=bool(visual_estimates), catalog=catalog, gpu=gpu,
-                           collision_model=collision_model)
+                           collision_model=collision_model, pts_estimate=pts_estimate)
             timing['finalize_outputs'] = perf_counter() - export_started
             timing['control_run'] = perf_counter() - run_started
             _write_json(output / 'summary.json', summary_view(report))
@@ -1451,6 +1468,8 @@ def main():
     parser.add_argument('--output', type=Path, default=None,
                         help='输出目录（默认：对应 commands.xxx/output）')
     parser.add_argument('--viewer', action='store_true')
+    parser.add_argument('--pts-estimate', action='store_true',
+                        help='用 pts_estimate 预测抓放位姿并执行原任务，不回退到 VLM')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--gpu', dest='gpu', action='store_true',
                       help='Route auto motion requests to cuRobo')
@@ -1476,7 +1495,7 @@ def main():
                  viewer=args.viewer, collision_probe=args.collision_probe,
                  object_library_url=args.object_library_url, start_object_library=args.start_object_library,
                  show_collision_geometry=args.show_collision_geometry, collision_model=args.collision_model,
-                 gpu=args.gpu)
+                 gpu=args.gpu, pts_estimate=args.pts_estimate)
     raise SystemExit(0 if result['success'] else 2 if result.get('status') == 'suspend' else 1)
 
 

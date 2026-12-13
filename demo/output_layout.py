@@ -101,7 +101,7 @@ def command_view(row, output, stem, write_json):
 def summary_view(report):
     result = {key: report[key] for key in (
         'request_id', 'success', 'status', 'frame_count', 'physics_steps', 'execution_backend',
-        'generated_code', 'code_export_error',
+        'pose_estimator', 'pts_estimates', 'generated_code', 'code_export_error',
         'collision_model', 'collision_backend', 'collision_engine', 'planning_collision_proxy',
         'trajectory_file', 'blackboard_file', 'final_scene_file', 'final_scene_export_error',
         'trajectory_export_error', 'execution_started', 'no_effect_verified',

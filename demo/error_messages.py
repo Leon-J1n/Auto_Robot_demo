@@ -54,6 +54,10 @@ def user_error(error, *, target_name=None, fallback='操作未能完成，请检
     target = error.get('target_name') or details.get('target_name') or target
     if code == 'MODULE_NOT_FOUND' and error.get('missing_module'):
         return '运行环境', f"无法导入 Python 模块 {error['missing_module']}，请检查项目文件和 Python 环境。"
+    if stage == 'pts_estimate_initialization':
+        return '点云位姿估计', '预测器初始化失败，请检查 pts_estimate/predictor.py 中的 create_predictor() 和任务报告。'
+    if code == 'PTS_ESTIMATE_FAILED':
+        return '点云位姿估计', f'未取得 {target} 的可用候选位姿，请检查任务报告中的 pts_estimates。'
     if code == 'PAYLOAD_NOT_FOUND':
         return '抓取物丢失', f'恢复次数已用完，重新感知时未找到 {target}。'
     if code == 'EXECUTION_TIMEOUT' and details.get('stroke_contact_lost'):

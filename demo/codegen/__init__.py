@@ -61,7 +61,7 @@ def skill_source(nodes, objects=None):
 
 
 def export_run(output, report, task, scene_file, trace, model, data, xml, *,
-               cameras, dual=False, catalog=None, gpu=False, collision_model=None, **_):
+               cameras, dual=False, catalog=None, gpu=False, collision_model=None, pts_estimate=False, **_):
     if not report.get("success"):
         return
     temp = None
@@ -87,7 +87,7 @@ def export_run(output, report, task, scene_file, trace, model, data, xml, *,
         tree = dict(version=1, request=task, nodes=nodes, schedule=report.get("schedule", []),
                     objects=objects, edges=edges,
                     options=dict(catalog=str(Path(catalog).resolve()) if catalog else None,
-                                 gpu=gpu, collision_model=collision_model,
+                                 gpu=gpu, collision_model=collision_model, pts_estimate=pts_estimate,
                                  start_object_library=True),
                     actions=trace.events, timestep_s=model.opt.timestep)
         (temp / "skill_tree.json").write_text(json.dumps(tree, ensure_ascii=False, indent=2,
