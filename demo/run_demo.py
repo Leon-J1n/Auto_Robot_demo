@@ -542,6 +542,20 @@ def run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                     show_collision_geometry=show_collision_geometry, collision_model=collision_model, gpu=gpu)
 
 
+def _scene_coordinator(scene_path, catalog):
+    asset_root = ROOT / 'services' / 'object_library_server' / 'data'
+    if catalog:
+        # The integration catalog may select a matching local OLS revision.
+        catalog_path = Path(catalog).resolve()
+        configured_root = json.loads(catalog_path.read_text(encoding='utf-8')).get('asset_root')
+        if configured_root:
+            asset_root = (catalog_path.parent / configured_root).resolve()
+    return SceneResourceCoordinator(
+        scene_file=scene_path,
+        asset_root=asset_root,
+    )
+
+
 def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
          output_dir=None, viewer=False, collision_probe=False,
          object_library_url=None, start_object_library=False, show_collision_geometry=False,
@@ -584,17 +598,7 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
         scene_file = task.get('scene_file')
     if scene_file:
         scene_path = (Path(command_file).parent / scene_file).resolve()
-        asset_root = ROOT / 'services' / 'object_library_server' / 'data'
-        if catalog:
-            # The integration catalog may select a matching local OLS revision.
-            catalog_path = Path(catalog).resolve()
-            configured_root = json.loads(catalog_path.read_text(encoding='utf-8')).get('asset_root')
-            if configured_root:
-                asset_root = (catalog_path.parent / configured_root).resolve()
-        coordinator = SceneResourceCoordinator(
-            scene_file=scene_path,
-            asset_root=asset_root,
-        )
+        coordinator = _scene_coordinator(scene_path, catalog)
     else:
         coordinator = SceneResourceCoordinator(catalog)
     backend = checker = None

@@ -198,10 +198,22 @@ def _earlier_descent_stop(arc, step):
 
 
 def _candidate(path, task, scene, options, pose_exports, *, channel):
-    from demo.run_demo import _run
+    from demo.run_demo import _run, _scene_coordinator
     path.mkdir(parents=True)
     _write(path / 'scene.json', scene)
     _write(path / 'task.json', task)
+    if not task['commands']:
+        # The stationary peer needs a model and initial state, but no planner.
+        from execution.backends.mujoco.backend import MuJoCoExecutionBackend
+        coordinator = _scene_coordinator(path / 'scene.json', options.get('catalog'))
+        resources = coordinator.resolve(task)
+        backend = MuJoCoExecutionBackend()
+        try:
+            backend.load(resources, path / 'output/runtime/mujoco')
+            channel.send((backend.data.qpos.copy(), backend.data.ctrl.copy(), False))
+        finally:
+            backend.close()
+        return
     trace = ControlTrace(channel, pose_exports)
     result = _run(path / 'task.json', output_dir=path / 'output', step_recorder=trace, **options)
     if not result['success']:
@@ -438,6 +450,8 @@ def run_dual(task, scene, output, *, viewer, **options):
         objects = {o['object_id_in_scene']: o for o in scene['objects']}
         from skills.task_skill import expand_dual_tasks
         commands = expand_dual_tasks(task['commands'], scene)
+        if not commands:
+            raise ValueError('commands must be a non-empty array')
         if any(c.get('arm') not in ('arm1', 'arm2') for c in commands):
             raise ValueError('Each command must name a configured scene arm')
         waves = _timeline(commands)
@@ -484,8 +498,6 @@ def run_dual(task, scene, output, *, viewer, **options):
         for i, binding in enumerate(bindings):
             arm_task = {**task, 'scene_file': 'scene.json',
                         'commands': [{**c, 'arm': 'arm1', 'depends_on': []} for c in grouped[i]]}
-            if not arm_task['commands']:
-                raise ValueError('Both configured arms require a candidate command')
             arm_scene = _arm_view(scene, binding, bindings[1-i]['object_id_in_scene'])
             arm_scene['scene_config']['face_peer_on_pick'] = sorted(peer_facing_grasps[i])
             workers.start(_candidate, (paths[i], arm_task, arm_scene, options, pose_exports[i]), candidate_initializer)
@@ -507,8 +519,9 @@ def run_dual(task, scene, output, *, viewer, **options):
             from mujoco import viewer as mjviewer
             view = mjviewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False)
             view.sync()
-        for channel in channels:
-            channel.send('ready')
+        active = [i for i, group in enumerate(grouped) if group]
+        for i in active:
+            channels[i].send('ready')
         packets = {i: workers.receive(i) for i, (_, _, needs) in enumerate(initial) if needs}
         if packets:
             observation, entries, poses = _global_observation(model, data, resolutions, scene, packets, sources)
@@ -543,12 +556,19 @@ def run_dual(task, scene, output, *, viewer, **options):
                     bid = model.body(obj['object_name_in_scene']).id
                     pickups[cmd['command_id']] = (i, bid, float(cmd['parameters']['distance']))
         mujoco.mj_forward(model, data)
+        # Hold all idle joints, including the gripper, in preview and execution.
+        if len(active) == 1:
+            idle = 1 - active[0]
+            idle_dofs = np.flatnonzero(body_owner[model.dof_bodyid] == idle)
+            widths = np.diff(np.append(model.jnt_qposadr, model.nq))
+            idle_qpos = np.flatnonzero(np.repeat(body_owner[model.jnt_bodyid] == idle, widths))
+            idle_pose = data.qpos[idle_qpos].copy()
         initial_heights = {cid: data.xpos[bid, 2] for cid, (_, bid, _) in pickups.items()}
         original_poses = {}
         report['schedule'] = []
         cmd_arm = {c['command_id']: int(c['arm'] == 'arm2') for c in commands}
         # Setup is part of each candidate and runs once, before the first command.
-        batches = [[(i, None) for i in range(2)]] + [
+        batches = [[(i, None) for i in active]] + [
             [(cmd_arm[cid], cid) for cid in wave] for wave in waves if wave]
         held = {}
         from execution.config import trajectory_settings
@@ -715,6 +735,9 @@ def run_dual(task, scene, output, *, viewer, **options):
                     model.actuator_forcerange[act, 0] = -limits
                     model.actuator_forcerange[act, 1] = limits
                 mujoco.mj_step(model, state)
+                if len(active) == 1:
+                    state.qpos[idle_qpos] = idle_pose
+                    state.qvel[idle_dofs] = 0.
                 for cid, bid, stop in upright:
                     if step >= stop and pour_section != 'stage':
                         continue
