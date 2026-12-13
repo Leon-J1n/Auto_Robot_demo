@@ -52,6 +52,8 @@ def user_error(error, *, target_name=None, fallback='操作未能完成，请检
     evidence = evidence if isinstance(evidence, dict) else {}
     target = target_name if target_name not in (None, 'None', '') else '目标物体'
     target = error.get('target_name') or details.get('target_name') or target
+    if code == 'MODULE_NOT_FOUND' and error.get('missing_module'):
+        return '运行环境', f"无法导入 Python 模块 {error['missing_module']}，请检查项目文件和 Python 环境。"
     if code == 'PAYLOAD_NOT_FOUND':
         return '抓取物丢失', f'恢复次数已用完，重新感知时未找到 {target}。'
     if code == 'EXECUTION_TIMEOUT' and details.get('stroke_contact_lost'):
@@ -131,6 +133,9 @@ def error_from_exception(exc, *, stage=None, existing=None):
         result.setdefault('error_code', getattr(code, 'value', code))
     if isinstance(existing, dict):
         result.update(existing)
+    if isinstance(exc, ModuleNotFoundError) and exc.name:
+        result.setdefault('error_code', 'MODULE_NOT_FOUND')
+        result['missing_module'] = exc.name
     if not result.get('error_message'):
         result['error_message'] = str(exc) or type(exc).__name__
     result.setdefault('failed_stage', stage)

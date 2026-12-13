@@ -1,6 +1,7 @@
 """Read-only HTTP client plus optional task-scoped local OLS lifecycle."""
 import json
 from pathlib import Path
+import sys
 import threading
 from urllib.parse import urlencode, urlsplit
 from urllib.request import build_opener, ProxyHandler
@@ -46,10 +47,19 @@ class ObjectLibraryClient:
         return self._get_asset('robot', robot_id)
 
 
+def load_local_server():
+    # The standalone OLS imports xauth_client, content_version and oss_link as siblings.
+    directory = str(Path(__file__).resolve().parent / 'object_library_server')
+    if directory not in sys.path:
+        sys.path.append(directory)
+    from .object_library_server import server
+    return server
+
+
 class LocalObjectLibraryService:
     """Use the original service and its copied database; only bind loopback."""
     def __init__(self):
-        from .object_library_server.server import make_server
+        make_server = load_local_server().make_server
         root = Path(__file__).resolve().parent / 'object_library_server'
         config = json.loads((root / 'config.json').read_text(encoding='utf-8'))
         config.update(host='127.0.0.1', port=0, data_dir=str(root / 'data'))

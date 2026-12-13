@@ -6,6 +6,13 @@ from demo.run_demo import step_message
 
 
 class UserErrorMessagesTests(unittest.TestCase):
+    def test_missing_module_identifies_dependency(self):
+        from demo.error_messages import error_from_exception, user_error
+        exc = ModuleNotFoundError("No module named 'xauth_client'", name='xauth_client')
+        category, cause = user_error(error_from_exception(exc, stage='validation'))
+        self.assertEqual(category, '运行环境')
+        self.assertIn('xauth_client', cause)
+
     def message(self, code, **fields):
         command = dict(skill_name='pick', parameters=dict(target=7))
         error = dict(error_code=code, error_message='Internal English diagnostics', **fields)
