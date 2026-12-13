@@ -43,16 +43,18 @@ class ControlTrace:
         self.arc = None
         self.command = None
         self.samples = []
+        self.actions = []
         self.receiving = None
         self.descent_stop_deg = None
 
     def _submit(self, *, pose=None, error=None):
-        self.channel.send(dict(command=self.command, samples=np.asarray(self.samples),
+        self.channel.send(dict(command=self.command, samples=np.asarray(self.samples), actions=self.actions,
                                arc=self.arc, pose=pose, error=error))
         reply = self.channel.recv()
         if reply != 'accepted' and not isinstance(reply, dict):
             raise RuntimeError('Dual-arm candidate cancelled')
         self.samples.clear()
+        self.actions.clear()
         self.arc = None
         return reply
 
@@ -567,6 +569,11 @@ def run_dual(task, scene, output, *, viewer, **options):
         original_poses = {}
         report['schedule'] = []
         cmd_arm = {c['command_id']: int(c['arm'] == 'arm2') for c in commands}
+        from demo.codegen.trace import PhysicsTrace
+        recorded = PhysicsTrace(model)
+        action_batches = {}
+        if len(active) == 1:
+            recorded.idle_qpos, recorded.idle_dofs = idle_qpos, idle_dofs
         # Setup is part of each candidate and runs once, before the first command.
         batches = [[(i, None) for i in active]] + [
             [(cmd_arm[cid], cid) for cid in wave] for wave in waves if wave]
@@ -704,6 +711,9 @@ def run_dual(task, scene, output, *, viewer, **options):
             elif pour_section == 'after_stage':
                 first_step = pour_arcs[batch[0][1]]['start']
                 seqs = [(i, seq[first_step:]) for i, seq in seqs]
+            if record:
+                for (arm, seq), (_, cid) in zip(seqs, batch):
+                    recorded.merge(action_batches[arm, cid], arm, first_step, len(seq))
             owners = body_owner.copy()
             for bid, owner in held.items():
                 owners[bid] = owner
@@ -734,6 +744,8 @@ def run_dual(task, scene, output, *, viewer, **options):
                     limits = row[-len(act):]
                     model.actuator_forcerange[act, 0] = -limits
                     model.actuator_forcerange[act, 1] = limits
+                if record:
+                    recorded.sample(model, state)
                 mujoco.mj_step(model, state)
                 if len(active) == 1:
                     state.qpos[idle_qpos] = idle_pose
@@ -851,6 +863,7 @@ def run_dual(task, scene, output, *, viewer, **options):
             if packet['command'] != cid:
                 raise ValueError(f"Expected command {cid}, received {packet['command']}")
             traces[arm][cid] = packet['samples']
+            action_batches[arm, cid] = packet.get('actions', [])
             errors[cid] = packet['error']
             if packet['arc'] is not None:
                 pour_arcs[cid] = packet['arc']
@@ -985,6 +998,9 @@ def run_dual(task, scene, output, *, viewer, **options):
         _write(output / 'snapshots/final_scene.json', final)
         report.update(trajectory_file=str(trajectory), final_scene_file='snapshots/final_scene.json')
         report.update(success=True, status='success')
+        from demo.codegen import export_run
+        export_run(output, report, task, scene, recorded, model, data, shared_xml,
+                   cameras=True, dual=True, **options)
     except Exception as exc:
         if isinstance(exc, PourConfigurationFailure):
             report['failed_pour_command'] = exc.command_id

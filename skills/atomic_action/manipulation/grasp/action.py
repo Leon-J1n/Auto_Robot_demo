@@ -37,6 +37,10 @@ class GraspAction:
         from execution.config import gripper_settings
         speeds = gripper_settings(params)
         open_width = params['open_width'] if 'open_width' in params else controller.maximum_width
+        log = getattr(runtime, 'action_log', None)
+        if log is not None:
+            log.mark(runtime, 'grasp', grasp_force=float(speeds['grasp_force']),
+                     open_width=float(params.get('close_width', 0.0)))
         controller.open(float(open_width),
                         speed=float(speeds['open_speed']), timeout=timeout)
         result = controller.close(

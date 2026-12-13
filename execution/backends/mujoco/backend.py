@@ -246,6 +246,9 @@ class MuJoCoExecutionBackend:
             self.data.qfrc_bias[self.dof_indices] + self.payload_gravity_torque())
 
     def step_physics(self):
+        log = getattr(self, 'action_log', None)
+        if log is not None and log.trace is not None and log.owner() is self:
+            log.trace.sample(self.model, self.data)
         recorder = getattr(self, 'step_recorder', None)
         if recorder is not None:
             recorder(self)
@@ -405,6 +408,9 @@ class MuJoCoExecutionBackend:
         velocity_gain = np.divide(damping, gains, out=np.zeros_like(gains), where=gains > 0)
         # Track a smooth reference with position actuators and gravity compensation.
         # Physics remains active: qpos is never assigned during playback.
+        log = getattr(self, 'action_log', None)
+        if log is not None:
+            log.motion(self, trajectory)
         while True:
             elapsed = float(self.data.time - sim_start)
             reference_time = elapsed

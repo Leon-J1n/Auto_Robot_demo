@@ -786,6 +786,12 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             backend.load(resources, output / 'runtime' / backend_name)
         if step_recorder is not None:
             step_recorder.initialized(backend, resolver is not None)
+        if backend_name == 'mujoco':
+            from demo.codegen.trace import ActionLog, PhysicsTrace
+            if step_recorder is None:
+                backend.action_log = ActionLog(backend, trace=PhysicsTrace(backend.model))
+            elif hasattr(step_recorder, 'actions'):
+                backend.action_log = ActionLog(backend, worker=step_recorder)
         report['consistency'] = coordinator.validate_consistency(resources, kin, checker, backend)
         if isinstance(checker, GraspCollisionChecker):
             checker.bind_backend(backend)
@@ -1012,6 +1018,8 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
                 index += 1
                 command = commands[index - 1]
                 command_started = perf_counter()
+                if getattr(backend, 'action_log', None) is not None:
+                    backend.action_log.command_id = command['command_id']
                 if step_recorder is not None:
                     _, parent, owner = console.groups[command['command_id']]
                     starts_placement = (isinstance(owner, PlaceOn) and owner.pickup_id
@@ -1404,6 +1412,12 @@ def _run(command_file, *, catalog=None, scene_file=None, backend_name='mujoco',
             report['allowed_carrying_contacts'] = list(getattr(checker, 'carrying_contact_log', {}).values())
             if 'final_state' in report:
                 _write_json(output / 'snapshots/state.json', report['final_state'])
+            if report['success'] and step_recorder is None and backend_name == 'mujoco':
+                from demo.codegen import export_run
+                export_run(output, report, task, resources.scene_file, backend.action_log.trace,
+                           backend.model, backend.data, backend.scene_path,
+                           cameras=bool(visual_estimates), catalog=catalog, gpu=gpu,
+                           collision_model=collision_model)
             timing['finalize_outputs'] = perf_counter() - export_started
             timing['control_run'] = perf_counter() - run_started
             _write_json(output / 'summary.json', summary_view(report))

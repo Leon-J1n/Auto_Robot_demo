@@ -108,6 +108,11 @@ output/：摘要、命令诊断、耗时、轨迹、末态场景
 ```text
 output/
 ├── summary.json
+├── generated_code/              # MuJoCo 任务成功后生成
+│   ├── atomic_actions.py
+│   ├── skill_chain.py
+│   ├── skill_tree.json
+│   └── paths.npz
 ├── commands/
 │   └── results.jsonl
 ├── metrics/
@@ -142,6 +147,22 @@ output/
 命令详情集中写入 `commands/results.jsonl`，子步骤嵌在所属命令记录内；同一命令失败后的重复落盘会更新原记录，不增加重复行。规划轨迹仍独立保存，例如 `planned/step_029_command_33.json` 中，`step_029` 表示第 29 步，`command_33` 表示请求中的 `command_id` 为 `33`。命令轨迹通过 `data_file` 和 `data_key` 引用数组，摘要不再列出逐命令详情。进程内 `run()` 仍返回完整报告，供诊断工具使用。
 
 中途失败时保存可用结果；初始化尚未完成时可能只有摘要，未生成的轨迹或末态文件不会补造。旧版的 `report.<pid>.json`、`report.json` 及 `planning_timing.<pid>.json` 不再写入，已有历史输出会在对应请求下次运行时被清理。
+
+### 成功后生成的两份代码
+
+单臂、双臂及双臂场景中仅一臂工作的 MuJoCo 任务共用一套导出逻辑。只有整次任务成功才发布 `generated_code/`。在 `summary.json` 中查看 `generated_code` 给出的目录、动作数及物理步数。如果写出失败，摘要会记录 `code_export_error`，保留原任务的成功状态。真机分支不生成这组文件。
+
+例如在 `commands.005` 成功后，从仓库根目录分别运行以下命令。去掉 `--viewer` 即可无窗口运行。
+
+```powershell
+.\.venv\Scripts\python.exe requests/commands.005/output/generated_code/atomic_actions.py --viewer
+.\.venv\Scripts\python.exe requests/commands.005/output/generated_code/skill_chain.py --viewer
+```
+
+- `atomic_actions.py` 仅调用运动和夹爪操作。关节角用弧度，TCP 位姿采用机器人基座坐标系，位置用米，固定 XYZ 欧拉角用度。动作按开始时间排列，双臂可以重叠执行。自定义曲线可由关节轨迹表示。脚本只在 MuJoCo 中执行，不下发真机。
+- `paths.npz` 保存初始状态、每个物理步的控制输入、接触配置变化及末态校验数据。原子脚本按原控制时序重新积分，校验末态 `qpos` 的最大绝对误差不超过 `1e-5`。增删或修改动作导致与记录不符时会报错。保留完整 `output/`、项目环境和模型资源，单独复制脚本无法复现。
+- `skill_chain.py` 展开 `task_skill` 和 `atomic_skill`。例如 `PickAndPlace` 包含 `PickUp` 与 `PlaceOn`，分别展开为 `approach → pick → lift_up` 和 `approach → put → retreat`。修改技能参数时需保持各子步骤一致。脚本校验组合结构后调用原仿真入口重新感知、规划并执行，依赖原有物体库和感知环境。结果写入 `.cache/generated_runs/<唯一编号>/output/`，轨迹可能变化。
+- `skill_tree.json` 保存原始请求、技能节点、参数、对象、双臂调度和动作。节点通过 `node_id` 区分，边包含父子关系 `contains`、同臂先后顺序 `next_on_arm` 和显式依赖 `depends_on`（前置节点指向后续节点）。叶节点的 `action_indices` 从 0 开始索引 `actions`，动作开始时间为 `step × timestep_s`。双臂实际并行和串行时段见 `schedule`。
 
 ## 6. 验证与限制
 

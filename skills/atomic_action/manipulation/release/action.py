@@ -19,6 +19,9 @@ class ReleaseAction:
             from execution.config import gripper_settings
             speeds = gripper_settings(params)
             open_width = params['open_width'] if 'open_width' in params else controller.maximum_width
+            log = getattr(runtime, 'action_log', None)
+            if log is not None:
+                log.mark(runtime, 'release', open_width=float(open_width))
             controller.open(float(open_width), speed=float(speeds['open_speed']), timeout=float(request.get('constraints', {}).get('timeout', 30.0)))
         return {'success': True, 'status': 'completed', 'selection': {'release_strategy': 'default_release'}, 'release_result': {'holding': False}, 'error': None}
 
