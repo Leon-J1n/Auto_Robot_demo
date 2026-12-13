@@ -1,0 +1,20 @@
+{
+  "task_key": "offline/00000000000000000000000000000002",
+  "observation_revision": 1,
+  "task": {
+    "schema_version": "2.0",
+    "request_id": "offline-bbox-diagnostic",
+    "commands": [
+      {
+        "command_id": "1",
+        "arm": "arm1",
+        "skill_name": "PickUp",
+        "parameters": {"target": 7, "distance": 0.05},
+        "depends_on": []
+      }
+    ]
+  },
+  "targets": [
+    {"target_id": 7, "camera_id": 1, "bbox_xyxy": [380, 77, 402, 93]}
+  ]
+}

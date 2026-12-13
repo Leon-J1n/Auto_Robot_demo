@@ -1,0 +1,25 @@
+{
+  "task_key": "offline/00000000000000000000000000000001",
+  "observation_revision": 1,
+  "task": {
+    "schema_version": "2.0",
+    "request_id": "offline-vertical-check",
+    "commands": [
+      {
+        "command_id": "1",
+        "arm": "arm1",
+        "skill_name": "lift_up",
+        "parameters": {"distance": 0.02},
+        "depends_on": []
+      },
+      {
+        "command_id": "2",
+        "arm": "arm1",
+        "skill_name": "observe",
+        "parameters": {},
+        "depends_on": ["1"]
+      }
+    ]
+  },
+  "targets": []
+}
