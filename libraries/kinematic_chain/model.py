@@ -165,6 +165,19 @@ class ChainRobotModel:
         self._cached_chain = (q.copy(), result)
         return result
 
+    def outside_workspace(self, pose, *, position_tolerance_m, orientation_tolerance_rad):
+        """A necessary reach condition for a fixed-base revolute chain at the requested orientation."""
+        if self._base_provider is not None:
+            return False
+        base = self._world_from_base
+        shoulder = base[:3, 3] + base[:3, :3] @ self._offsets[0]
+        tool = self._tip_rotation.T @ self._offsets[-1]
+        wrist = pose[:3, 3] - pose[:3, :3] @ tool
+        span = np.linalg.norm(self._offsets[1:-1], axis=1).sum()
+        # IK may accept small TCP and angular residuals. Both can move the wrist.
+        allowance = position_tolerance_m + 2 * np.linalg.norm(tool) * np.sin(min(np.pi, orientation_tolerance_rad) / 2)
+        return np.linalg.norm(wrist - shoulder) > span + allowance + 1e-9
+
     def forward(self, joints):
         tip = self.base_transform(joints) @ self._chain_pose(joints)[0]
         return {"position": tip[:3, 3].copy(), "rotation_matrix": tip[:3, :3].copy()}

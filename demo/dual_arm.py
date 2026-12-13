@@ -1,11 +1,8 @@
 """Plan per-arm candidates and validate their controls on one MuJoCo clock."""
-from concurrent.futures import ProcessPoolExecutor
 from copy import copy
-from contextlib import ExitStack
 import json
 import time
 from bisect import bisect_right
-from multiprocessing import Pipe
 from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
@@ -13,9 +10,14 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from demo.dual_workers import CandidateFailure, CandidateWorkers
 from execution.resources import component
 from execution.resources.joints import joint_names
 from skills.atomic_skill.pour import pour_configuration_order
+
+
+# The bridge can install per-process file isolation before native libraries load.
+candidate_initializer = None
 
 
 def _write(path, value):
@@ -195,7 +197,7 @@ def _earlier_descent_stop(arc, step):
                  if arc['descent_start'] <= angle < cutoff), None)
 
 
-def _candidate(path, task, scene, options, channel, pose_exports):
+def _candidate(path, task, scene, options, pose_exports, *, channel):
     from demo.run_demo import _run
     path.mkdir(parents=True)
     _write(path / 'scene.json', scene)
@@ -206,8 +208,9 @@ def _candidate(path, task, scene, options, channel, pose_exports):
         error = result.get('error') or {}
         failed = next((row for row in reversed(result.get('steps', [])) if not row.get('success')), {})
         if failed.get('gripper_configuration') in ('opposed', 'orthogonal'):
-            raise PourConfigurationFailure(failed['command_id'], error.get('error_message') or str(error))
-        raise ValueError(f"{path.name} planning failed: {error.get('error_message') or error.get('message') or result.get('status')}")
+            error = dict(error, failed_pour_command=failed['command_id'])
+        raise CandidateFailure(path.name, dict(error or {'error_message': result.get('status')},
+                                               command_id=failed.get('command_id')))
 
 
 def _combined_xml(paths, robot_names, output):
@@ -309,14 +312,6 @@ def _global_observation(model, data, resolutions, scene, packets, sources):
         return report, candidates, resolver.observed_objects
     finally:
         backend.close()
-
-
-def _receive(channel, future):
-    while not channel.poll(.05):
-        if future.done():
-            future.result()
-            raise RuntimeError('Arm worker exited before sending the expected message')
-    return channel.recv()
 
 
 class Interference(Exception):
@@ -431,7 +426,7 @@ def _timeline(commands):
 
 def run_dual(task, scene, output, *, viewer, **options):
     runtime = output / 'runtime'
-    workers = ExitStack()
+    workers = CandidateWorkers()
     report = dict(request_id=task['request_id'], success=False, execution_started=False, steps=[])
     view = None
     try:
@@ -484,21 +479,8 @@ def run_dual(task, scene, output, *, viewer, **options):
                 # waiting pouring wrist can occupy the receiving cup's path.
                 peer_facing_grasps[src].add(params['target'])
                 peer_facing_grasps[1-src].add(params['source'])
-        channels = [Pipe() for _ in bindings]
+        workers.retryable.update(deliveries)
         xmls = [p / 'output/runtime/mujoco/scene.mjcf.xml' for p in paths]
-        pool = workers.enter_context(ProcessPoolExecutor(2))
-        futures = []
-
-        def close_channels():
-            for channel, worker_channel in channels:
-                try:
-                    channel.send(None)
-                except (EOFError, OSError):
-                    pass
-                channel.close()
-                worker_channel.close()
-
-        workers.callback(close_channels)
         for i, binding in enumerate(bindings):
             arm_task = {**task, 'scene_file': 'scene.json',
                         'commands': [{**c, 'arm': 'arm1', 'depends_on': []} for c in grouped[i]]}
@@ -506,8 +488,9 @@ def run_dual(task, scene, output, *, viewer, **options):
                 raise ValueError('Both configured arms require a candidate command')
             arm_scene = _arm_view(scene, binding, bindings[1-i]['object_id_in_scene'])
             arm_scene['scene_config']['face_peer_on_pick'] = sorted(peer_facing_grasps[i])
-            futures.append(pool.submit(_candidate, paths[i], arm_task, arm_scene, options, channels[i][1], pose_exports[i]))
-        initial = [_receive(channel, future) for (channel, _), future in zip(channels, futures)]
+            workers.start(_candidate, (paths[i], arm_task, arm_scene, options, pose_exports[i]), candidate_initializer)
+        channels = workers.channels
+        initial = [workers.receive(i) for i in range(len(bindings))]
         shared_xml = output / 'runtime/dual.mjcf.xml'
         _combined_xml(xmls, names, shared_xml)
         from sensors.camera_mujoco.scene import load_scene_with_cameras
@@ -524,15 +507,15 @@ def run_dual(task, scene, output, *, viewer, **options):
             from mujoco import viewer as mjviewer
             view = mjviewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False)
             view.sync()
-        for channel, _ in channels:
+        for channel in channels:
             channel.send('ready')
-        packets = {i: _receive(channels[i][0], futures[i]) for i, (_, _, needs) in enumerate(initial) if needs}
+        packets = {i: workers.receive(i) for i, (_, _, needs) in enumerate(initial) if needs}
         if packets:
             observation, entries, poses = _global_observation(model, data, resolutions, scene, packets, sources)
             report['global_perception'] = observation
             for i, packet in packets.items():
                 keys = {str(c['command_id']) for c in packet[-1]}
-                channels[i][0].send((observation, {k: v for k, v in entries.items() if k in keys}, poses))
+                channels[i].send((observation, {k: v for k, v in entries.items() if k in keys}, poses))
         arm_ctrl, arm_dof, traces = [], [], []
         body_owner = np.full(model.nbody, -1)
         pickups = {}
@@ -841,7 +824,7 @@ def run_dual(task, scene, output, *, viewer, **options):
         errors = {}
 
         def receive_candidate(arm, cid):
-            packet = _receive(channels[arm][0], futures[arm])
+            packet = workers.receive(arm)
             if packet['command'] != cid:
                 raise ValueError(f"Expected command {cid}, received {packet['command']}")
             traces[arm][cid] = packet['samples']
@@ -858,7 +841,7 @@ def run_dual(task, scene, output, *, viewer, **options):
             params = dict(gripper_configuration=configurations[cid])
             if stop is not None:
                 params['descent_stop_deg'] = stop
-            channels[arm][0].send(params)
+            channels[arm].send(params)
             receive_candidate(arm, cid)
 
         def check(batch, *, paired=False):
@@ -919,7 +902,7 @@ def run_dual(task, scene, output, *, viewer, **options):
                             body = model.body_parentid[body]
                         if body:
                             joints.append((name, joint.qpos.copy(), joint.qvel.copy()))
-                    channels[arm][0].send(('start_place', cid, joints))
+                    channels[arm].send(('start_place', cid, joints))
             for arm, cid in batch:
                 if cid in pickups:
                     bid = pickups[cid][1]
@@ -927,7 +910,7 @@ def run_dual(task, scene, output, *, viewer, **options):
                 if cid in deliveries:
                     if paired and errors[deliveries[cid]]:
                         raise ValueError(f'Receiving move failed: {errors[deliveries[cid]]}')
-                    channels[arm][0].send(exported[deliveries[cid]])
+                    channels[arm].send(exported[deliveries[cid]])
                 receive_candidate(arm, cid)
             for group, section in command_sections(batch, paired):
                 start = float(data.time)
@@ -948,15 +931,14 @@ def run_dual(task, scene, output, *, viewer, **options):
                     if cid in configurations:
                         attempts.append(dict(configurations={cid: configurations[cid]}, start_s=start,
                                              success=True, error=None))
-                    channels[i][0].send('accepted')
-                    if cid in configurations and _receive(channels[i][0], futures[i]) != ('pour_completed', cid):
+                    channels[i].send('accepted')
+                    if cid in configurations and workers.receive(i) != ('pour_completed', cid):
                         raise RuntimeError(f'Missing completion of pour {cid}')
                 labels = [staging_moves.get(cid, cid) if section == 'stage' else cid for _, cid in group if cid]
                 report['schedule'].append(dict(commands=labels,
                                                start_s=start, end_s=float(data.time),
                                                **({'pour_section': section} if section else {})))
-        for future in futures:
-            future.result()
+        workers.finish()
         for cid, (_, bid, _) in pickups.items():
             if bid in held:
                 verify_grip(data, cid)
@@ -984,13 +966,18 @@ def run_dual(task, scene, output, *, viewer, **options):
         if isinstance(exc, PourConfigurationFailure):
             report['failed_pour_command'] = exc.command_id
         report.update(status='error', error={'message': str(exc), 'type': type(exc).__name__})
+        if isinstance(exc, CandidateFailure):
+            report['error'].update(exc.error, message=str(exc))
+            if exc.error.get('failed_pour_command'):
+                report['failed_pour_command'] = exc.error['failed_pour_command']
         print(f'error|双臂任务|{exc}', flush=True)
     finally:
         workers.close()
-        _write(output / 'summary.json', report)
+        from demo.run_demo import _write_json
+        _write_json(output / 'summary.json', report)
         if view is not None:
             try:
-                while not report.get('failed_pour_command') and view.is_running():
+                while report['success'] and view.is_running():
                     view.sync()
                     time.sleep(1 / 30)
             finally:

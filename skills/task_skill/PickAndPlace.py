@@ -36,6 +36,28 @@ def _measure(record, stage):
             times[stage] = times.get(stage, 0.) + perf_counter() - started
 
 
+def _placement_candidates(destination):
+    from demo.interaction.drawer_placement import nearby_release_points
+    points = (nearby_release_points(destination) if destination.get('visual_estimate', {}).get('drawer_opening')
+              else [destination])
+    return [candidate for point in points for candidate in point['candidates']]
+
+
+def _reachable_candidates(kin, candidates, phase, target):
+    outside = getattr(getattr(kin, 'robot', None), 'outside_workspace', None)
+    if not callable(outside) or not candidates:
+        return candidates
+    tolerance = kin.ik_validation
+    possible = [candidate for candidate in candidates if not outside(
+        np.asarray(candidate['world_from_control']), position_tolerance_m=tolerance['position_tolerance_m'],
+        orientation_tolerance_rad=tolerance['orientation_tolerance_rad'])]
+    if not possible:
+        raise PlanningError(f'{phase}: all {len(candidates)} target poses are outside the arm workspace',
+                            code='TARGET_POSE_UNREACHABLE', details=dict(
+                                phase=phase, target_id=target, candidate_count=len(candidates)))
+    return possible
+
+
 class PickAndPlace:
     def __init__(self, command):
         params = command['parameters']
@@ -56,14 +78,23 @@ class PickAndPlace:
         step = command['command_id']
         resolver.set_command_context(step)
         pick = resolver.resolve(self.pickup.steps[0]['parameters']['target'], executor.resources, state)
+        pick = dict(pick, candidates=_reachable_candidates(executor.kinematics, pick['candidates'],
+                                                            'pick.endpoint', pick['target_id']))
+        put = self.place.steps[1]
+        resolver.set_command_context(put['command_id'])
+        try:
+            destination = resolver.resolve(put['parameters']['target'], executor.resources, state, preflight=True)
+        finally:
+            resolver.set_command_context(step)
+        places = _reachable_candidates(executor.kinematics, _placement_candidates(destination),
+                                       'put.endpoint', destination['target_id'])
         scene = _TransferScene(self, executor)
         scene.placement_search = placement_search if placement_search is not None else []
-        destination = None
         rejected_lifts = {}
         last_failure = None
 
         def validate(q, candidate):
-            nonlocal destination, last_failure
+            nonlocal last_failure
             goal = np.asarray(candidate['world_from_control'])
             axis = goal[:3, :3] @ ApproachSkill._axis_vector(np.asarray(pick['control_from_grasp'])[:3, 3])
             last_failure = dict(success=False, phase='approach', reason='No reachable pregrasp configuration')
@@ -87,18 +118,8 @@ class PickAndPlace:
                                 scene.controller.relative_pose.tobytes())
                     if lift_key in rejected_lifts:
                         return rejected_lifts[lift_key]
-                    if destination is None:
-                        put = self.place.steps[1]
-                        resolver.set_command_context(put['command_id'])
-                        sensing_started = perf_counter()
-                        try:
-                            destination = resolver.resolve(put['parameters']['target'], executor.resources,
-                                                           state, preflight=True)
-                        finally:
-                            scene.deadline += perf_counter() - sensing_started
-                            resolver.set_command_context(step)
                     try:
-                        place, offset = scene.transfer(destination)
+                        place, offset = scene.transfer(destination, places)
                     except (IKError, PlanningError) as exc:
                         last_failure = dict(success=False, phase=scene.phase, reason=str(exc),
                                             details=getattr(exc, 'details', None))
@@ -287,27 +308,35 @@ class _TransferScene:
                 record['approach_s'] = elapsed
 
     def pickup_candidates(self, goal, axis, grasp_q):
-        """Visit all pregrasp distances and IK branches before allowing joint-space picks."""
-        fallback = []
+        """Try unobstructed approaches first and keep blocked segments for detour planning."""
+        fallback, detours = [], []
         distances = search_distances({}, minimum=ApproachSkill.MIN_DISTANCE,
                                      maximum=ApproachSkill.MAX_DISTANCE, step=ApproachSkill.STEP)
         for distance in distances:
-            if perf_counter() >= self.deadline:
+            remaining = self.deadline - perf_counter()
+            if remaining <= 0:
                 raise PlanningError('Pregrasp search timed out', code='PLANNING_TIMEOUT')
             pre = ApproachSkill.candidate_pose(goal, axis, distance)
             try:
                 branches = self.kin.solve_all(dict(position=pre[:3, 3], rotation_matrix=pre[:3, :3]),
-                                              seed=grasp_q, max_solutions=8).solutions
+                                              seed=grasp_q, timeout=min(2., remaining), max_solutions=8).solutions
             except IKError:
                 continue
             for pre_q in sorted(branches, key=lambda joints: np.sum(np.abs(joints - grasp_q))):
                 self.reset()
                 if self.checker.check(pre_q, safety_distance=self.margin).in_collision:
                     continue
-                fallback.append((distance, pre_q))
-                yield distance, pre_q, True
+                if self.checker.check_path([self.backend.get_joint_positions(), pre_q],
+                                           safety_distance=self.margin).in_collision:
+                    detours.append((distance, pre_q))
+                else:
+                    fallback.append((distance, pre_q))
+                    yield distance, pre_q, True
         for distance, pre_q in sorted(fallback, key=lambda item: np.sum(np.abs(item[1] - grasp_q))):
             yield distance, pre_q, False
+        for linear in (True, False):
+            for distance, pre_q in detours:
+                yield distance, pre_q, linear
 
     def contact(self, phase, goal):
         try:
@@ -328,13 +357,9 @@ class _TransferScene:
             self.checker.clear_lift_clearance()
             self.checker.support_geoms = set()
 
-    def transfer(self, destination):
+    def transfer(self, destination, candidates):
         saved = self.backend.data.qpos.copy()
         name = self.controller.held_name
-        from demo.interaction.drawer_placement import nearby_release_points
-        points = (nearby_release_points(destination) if destination.get('visual_estimate', {}).get('drawer_opening')
-                  else [destination])
-        candidates = (candidate for point in points for candidate in point['candidates'])
         distances = search_distances({}, minimum=ApproachSkill.MIN_DISTANCE, maximum=ApproachSkill.MAX_DISTANCE,
                                      step=ApproachSkill.STEP)
         calibration = np.asarray(destination['control_from_grasp'])
@@ -352,14 +377,15 @@ class _TransferScene:
             self.controller.held_name = name
             self.backend.contact_target = self.backend.contact_target_object_id = None
             self.phase = 'put.endpoint'
-            if perf_counter() >= self.deadline:
+            remaining = self.deadline - perf_counter()
+            if remaining <= 0:
                 trace['endpoint_rejection'] = 'deadline'
                 raise PlanningError('Placement lookahead timed out', code='PLANNING_TIMEOUT', details=attempts)
             try:
                 with _measure(trace, 'endpoint_ik'):
                     branches = self.kin.solve_all(
                         dict(position=goal[:3, 3], rotation_matrix=goal[:3, :3]),
-                        seed=self.backend.get_joint_positions(), max_solutions=8).solutions
+                        seed=self.backend.get_joint_positions(), timeout=min(2., remaining), max_solutions=8).solutions
             except IKError as exc:
                 trace['endpoint_rejection'] = str(exc)
                 attempts.append(dict(phase=self.phase, reason=str(exc)))
@@ -393,7 +419,7 @@ class _TransferScene:
                     attempts.append(dict(phase=self.phase, distance_m=float(distance), reason=str(exc),
                                          details=getattr(exc, 'details', None)))
                     if perf_counter() >= self.deadline:
-                        raise PlanningError('Placement lookahead timed out', details=attempts) from exc
+                        raise PlanningError('Placement lookahead timed out', code='PLANNING_TIMEOUT', details=attempts) from exc
         raise PlanningError('No connected approach, put and retreat', details=attempts)
 
     def put_and_retreat(self, candidate, destination):
